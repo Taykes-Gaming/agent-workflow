@@ -5,7 +5,8 @@ The review gate as one command: the built-in `/code-review` run by a fresh
 `claude -p` session, in a detached worktree at the PR's head commit, so it
 sees exactly the PR and none of the author's context or anything written
 after it. Spend is capped, the run posts its own findings (`--comment`), and
-wf prints one line with what it cost.
+wf prints one line with what it cost. See docs/reviews/comparison.md for why
+this recipe and not the code-review plugin.
 
 A headless run that is denied a tool still ends in "success", so wf never
 takes the run's word that it posted: after the run it looks for a comment or
@@ -42,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -467,18 +469,29 @@ def _now():
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _posted_since(gh, repo, n, started):
+def _posted_since(gh, repo, n, started, *, marker=None, exclude_marker=None):
     """Whether a conversation comment, inline comment or review (whatever /code-review --comment posts) landed on
-    the PR at or after `started`: at most three single-page GETs, stopping at the first hit."""
-    for path in (f"issues/{n}/comments", f"pulls/{n}/comments"):
-        if gh.get(f"/repos/{repo}/{path}?since={started}&per_page=1"):
+    the PR at or after `started`: at most three single-page GETs, stopping at the first hit. When `marker` or
+    `exclude_marker` is set (concurrent builtin + lean), issue comments are filtered by that marker."""
+    if marker is not None:
+        comments = gh.get(f"/repos/{repo}/issues/{n}/comments?since={started}&per_page=100") or []
+        return any(marker in (c.get("body") or "") for c in comments)
+    if exclude_marker is not None:
+        comments = gh.get(f"/repos/{repo}/issues/{n}/comments?since={started}&per_page=100") or []
+        if any(exclude_marker not in (c.get("body") or "") for c in comments):
             return True
+        if gh.get(f"/repos/{repo}/pulls/{n}/comments?since={started}&per_page=1"):
+            return True
+    else:
+        for path in (f"issues/{n}/comments", f"pulls/{n}/comments"):
+            if gh.get(f"/repos/{repo}/{path}?since={started}&per_page=1"):
+                return True
     return any((r.get("submitted_at") or "") >= started
                for r in gh.get(f"/repos/{repo}/pulls/{n}/reviews?per_page=100") or [])
 
 
-def _check_posted(gh, repo, n, started, result, what, kept):
-    if _posted_since(gh, repo, n, started):
+def _check_posted(gh, repo, n, started, result, what, kept, *, marker=None, exclude_marker=None):
+    if _posted_since(gh, repo, n, started, marker=marker, exclude_marker=exclude_marker):
         return
     denied = sorted({str((d.get("tool_input") or {}).get("command") or d.get("tool_name") or "?")[:80]
                      for d in result.get("permission_denials") or []})
@@ -556,39 +569,72 @@ def run(args, cfg, board):
                                       config, branch)
             return
         slash = f"/code-review {n} {level}" + (" --comment" if post else "")
+        builtin_argv = ["-p", slash, *common]
         started = _now()
-        result = runner.claude(["-p", slash, *common], cwd=tree)
-        kept = _keep(keep, n, "builtin", result, branch)
-        _check(result, "review")
+        if not args.lean:
+            result = runner.claude(builtin_argv, cwd=tree)
+            kept = _keep(keep, n, "builtin", result, branch)
+            _check(result, "review")
+            if post:
+                _check_posted(board.gh, repo, n, started, result, "review", kept)
+            _record(keep, n, head, kept, "builtin")
+            u = _usage(result)
+            verb = "review posted" if post else "findings below"
+            shape = f" ({tier}: {why}; level {level})" if tier else ""
+            yield (f"#{n}: {verb}{shape}, {_spent(u)}",
+                   {"pr": n, "variant": "builtin", "tier": tier, "level": level, "posted": post, "head": head, **u,
+                    "kept": str(kept)})
+            if args.no_post:
+                yield str(result.get("result") or "").rstrip(), {"pr": n, "variant": "builtin", "text": result.get("result")}
+            return
+
+        lean_slash = (f"/wf-review:review {n}" + (" --no-post --out .wf-review-lean.md" if args.no_post else "")
+                      + f" --config {shlex.quote(config)}" + (f" --tier {tier}" if tier else "") + f" --api {s['api']}")
+        lean_argv = ["-p", lean_slash, *common, "Write"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_builtin = pool.submit(runner.claude, builtin_argv, cwd=tree)
+            f_lean = pool.submit(runner.claude, lean_argv, cwd=tree)
+            builtin_err = lean_err = None
+            builtin_res = lean_res = None
+            try:
+                builtin_res = f_builtin.result()
+            except WfError as e:
+                builtin_err = e
+            try:
+                lean_res = f_lean.result()
+            except WfError as e:
+                lean_err = e
+
+        kept = _keep(keep, n, "builtin", builtin_res, branch) if builtin_res is not None else None
+        lean_kept = _keep(keep, n, "lean", lean_res, branch) if lean_res is not None else None
+        if builtin_err is not None:
+            raise builtin_err
+        _check(builtin_res, "review")
         if post:
-            _check_posted(board.gh, repo, n, started, result, "review", kept)
+            _check_posted(board.gh, repo, n, started, builtin_res, "review", kept, exclude_marker=MARKER)
         _record(keep, n, head, kept, "builtin")
-        u = _usage(result)
+        u = _usage(builtin_res)
         verb = "review posted" if post else "findings below"
         shape = f" ({tier}: {why}; level {level})" if tier else ""
         yield (f"#{n}: {verb}{shape}, {_spent(u)}",
                {"pr": n, "variant": "builtin", "tier": tier, "level": level, "posted": post, "head": head, **u,
                 "kept": str(kept)})
         if args.no_post:
-            yield str(result.get("result") or "").rstrip(), {"pr": n, "variant": "builtin", "text": result.get("result")}
+            yield str(builtin_res.get("result") or "").rstrip(), {"pr": n, "variant": "builtin", "text": builtin_res.get("result")}
 
-        if args.lean:
-            slash = (f"/wf-review:review {n}" + (" --no-post --out .wf-review-lean.md" if args.no_post else "")
-                     + f" --config {shlex.quote(config)}" + (f" --tier {tier}" if tier else "") + f" --api {s['api']}")
-            started = _now()
-            result = runner.claude(["-p", slash, *common, "Write"], cwd=tree)
-            kept = _keep(keep, n, "lean", result, branch)
-            _check(result, "wf-review")
-            if post:
-                _check_posted(board.gh, repo, n, started, result, "wf-review", kept)
-            u = _usage(result)
-            yield (f"#{n}: wf-review {'posted' if post else 'written'}, "
-                   f"{_spent(u)}",
-                   {"pr": n, "variant": "lean", "posted": post, "head": head, **u, "kept": str(kept)})
-            if args.no_post:
-                out = Path(tree) / ".wf-review-lean.md"
-                if out.is_file():
-                    yield out.read_text().rstrip(), {"pr": n, "variant": "lean", "text": out.read_text()}
+        if lean_err is not None:
+            raise lean_err
+        _check(lean_res, "wf-review")
+        if post:
+            _check_posted(board.gh, repo, n, started, lean_res, "wf-review", lean_kept, marker=MARKER)
+        u = _usage(lean_res)
+        yield (f"#{n}: wf-review {'posted' if post else 'written'}, "
+               f"{_spent(u)}",
+               {"pr": n, "variant": "lean", "posted": post, "head": head, **u, "kept": str(lean_kept)})
+        if args.no_post:
+            out = Path(tree) / ".wf-review-lean.md"
+            if out.is_file():
+                yield out.read_text().rstrip(), {"pr": n, "variant": "lean", "text": out.read_text()}
     finally:
         try:
             runner.git("worktree", "remove", "--force", tree)

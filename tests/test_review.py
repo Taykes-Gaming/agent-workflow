@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -61,7 +62,7 @@ EXPORTS = {"ses_a": _lane(0.20), "ses_b": _lane(0.30)}
 
 
 class FakeRunner:
-    def __init__(self, results=None, origin="git@github.com:acme/web.git", changed="src/wf/gh.py"):
+    def __init__(self, results=None, origin="git@github.com:brookesy2/Opentrainr.git", changed="src/wf/gh.py"):
         self.calls = []
         self.results = list(results or [OK])
         self.origin = origin
@@ -73,6 +74,7 @@ class FakeRunner:
         self.events = list(EVENTS)
         self.exports = dict(EXPORTS)
         self.version = "2.1.0"
+        self._lock = threading.Lock()
 
     def git(self, *args, cwd=None):
         self.calls.append(("git", *args))
@@ -89,11 +91,14 @@ class FakeRunner:
         return ""
 
     def claude(self, argv, cwd):
-        self.calls.append(("claude", *argv))
-        self.cwd = cwd
+        with self._lock:
+            self.calls.append(("claude", *argv))
+            self.cwd = cwd
+            idx = -1 if len(argv) > 1 and argv[1].startswith("/wf-review:review") and len(self.results) > 1 else 0
+            res = self.results.pop(idx)
         if self.on_claude:
             self.on_claude()
-        return self.results.pop(0)
+        return res
 
     def prep(self, argv, cwd):
         """Writes the prep.json lanes the real prep would for its --tier/--since and --config, with an issue and no
@@ -131,7 +136,7 @@ class FakeRunner:
 
 WEB_DENIES = [("gh pr view *--web*", "deny"), ("gh pr view *-w*", "deny"),
               ("gh issue view *--web*", "deny"), ("gh issue view *-w*", "deny")]
-PR = "/repos/acme/web"
+PR = "/repos/brookesy2/Opentrainr"
 COMMENT_LISTS = (f"{PR}/pulls/12/reviews", f"{PR}/pulls/12/comments", f"{PR}/issues/12/comments")
 
 
@@ -177,6 +182,9 @@ class ReviewTest(unittest.TestCase):
     def claude_call(self, i=0):
         return [c for c in self.runner.calls if c[0] == "claude"][i]
 
+    def claude_call_for(self, prefix):
+        return next(c for c in self.runner.calls if c[0] == "claude" and len(c) > 2 and c[2].startswith(prefix))
+
     def posting_pr(self):
         gh = with_pr(FakeGh())
         self.runner.on_claude = posts(gh)
@@ -202,7 +210,7 @@ class ReviewTest(unittest.TestCase):
             self.assertEqual(c[c.index(flag) + 1], value)
         prompt = c[c.index("--append-system-prompt") + 1]
         self.assertIn("issue #11", prompt)
-        self.assertIn("gh api repos/acme/web/issues/11", prompt)
+        self.assertIn("gh api repos/brookesy2/Opentrainr/issues/11", prompt)
         self.assertNotIn("House rules", prompt)
         self.assertNotIn("Write", c[c.index("--allowedTools"):])
         self.assertEqual(len([x for x in self.runner.calls if x[0] == "claude"]), 1)
@@ -373,7 +381,7 @@ class ReviewTest(unittest.TestCase):
     def test_write_still_extends_the_allowed_tools(self):
         self.runner.results = [OK, OK]
         run(["review", "12", "--no-post", "--lean"], with_pr(FakeGh()))
-        c = self.claude_call(1)
+        c = self.claude_call_for("/wf-review:review")
         i = c.index("--allowedTools")
         self.assertEqual(c[-1], "Write")
         self.assertFalse([a for a in c[i + 1:] if a.startswith("--")])
@@ -383,13 +391,55 @@ class ReviewTest(unittest.TestCase):
         code, out, _ = run(["review", "12", "--no-post", "--lean"], with_pr(FakeGh()))
         self.assertEqual(code, 0)
         self.assertEqual(out.splitlines()[:2], ["#12: findings below, $2.38 (90k, +1900k cache)", "1. A finding."])
-        self.assertEqual(self.claude_call(0)[2], "/code-review 12 high")
-        second = self.claude_call(1)
+        self.assertEqual(self.claude_call_for("/code-review")[2], "/code-review 12 high")
+        second = self.claude_call_for("/wf-review:review")
         self.assertEqual(re.sub(r" --config \S+", "", second[2]),
                          "/wf-review:review 12 --no-post --out .wf-review-lean.md --api rest")
         self.assertEqual(second[-1], "Write")
         self.assertIn("#12: wf-review written, $1.50", out)
         self.assertTrue((Path(self.runner.git_dir) / "wf-review" / "pr-12-lean.json").is_file())
+
+    def test_lean_runs_in_parallel_with_builtin(self):
+        barrier = threading.Barrier(2, timeout=2)
+        self.runner.results = [{**OK, "result": "builtin"}, {**OK, "num_turns": 3, "total_cost_usd": 1.2}]
+        self.runner.on_claude = barrier.wait
+        gh = with_pr(FakeGh())
+        gh.extra[("GET", f"{PR}/pulls/12")][1]["head"]["ref"] = "claude/11-x"
+        code, out, err = run(["review", "12", "--no-post", "--lean"], gh)
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("#12: findings below, $2.38"))
+        self.assertIn("#12: wf-review written, $1.20", out)
+        from wf import ledger
+        entries = ledger.read(self.runner.git_dir, "claude/11-x")
+        self.assertEqual([e["variant"] for e in entries], ["builtin", "lean"])
+
+    def test_parallel_lean_checks_each_runs_own_post(self):
+        # Only builtin posts (no wf-review marker) -> wf-review fails
+        gh = with_pr(FakeGh())
+        gh.extra[("GET", f"{PR}/issues/12/comments")] = (200, [{"id": 10, "body": "builtin finding"}])
+        self.runner.results = [OK, OK]
+        code, _, err = run(["review", "12", "--lean"], gh)
+        self.assertEqual(code, 1)
+        self.assertIn("wf-review reported success but posted nothing", err)
+
+        # Only lean posts (has wf-review marker) -> builtin fails
+        gh = with_pr(FakeGh())
+        gh.extra[("GET", f"{PR}/issues/12/comments")] = (200, [{"id": 11, "body": f"{review.MARKER}\nlean"}])
+        self.runner.results = [OK, OK]
+        code, _, err = run(["review", "12", "--lean"], gh)
+        self.assertEqual(code, 1)
+        self.assertIn("review reported success but posted nothing", err)
+
+        # Both post -> succeeds
+        gh = with_pr(FakeGh())
+        gh.extra[("GET", f"{PR}/issues/12/comments")] = (
+            200, [{"id": 10, "body": "builtin finding"}, {"id": 11, "body": f"{review.MARKER}\nlean"}])
+        self.runner.results = [OK, OK]
+        code, out, err = run(["review", "12", "--lean"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("#12: review posted", out)
+        self.assertIn("#12: wf-review posted", out)
 
     def test_json_output(self):
         code, out, _ = run(["review", "12", "--json"], self.posting_pr())
@@ -425,7 +475,7 @@ class OpencodeTest(unittest.TestCase):
                               "lanes anthropic/claude-sonnet-5-5), $0.65 (50k, +200k cache)\n")
         tree = str(Path(self.runner.dir).resolve() / "pr-12")
         p = next(c for c in self.runner.calls if c[0] == "prep")
-        self.assertEqual(p[:7] + p[-4:], ("prep", "12", "--repo", "acme/web", "--dir", f"{tree}/.wf-review",
+        self.assertEqual(p[:7] + p[-4:], ("prep", "12", "--repo", "brookesy2/Opentrainr", "--dir", f"{tree}/.wf-review",
                                           "--force", "--config", self.runner.wf_config, "--api", "rest"))
         self.assertEqual((self.runner.prep_cwd, self.runner.cwd), (tree, tree))
         self.assertIn({"action": "external_directory", "resource": f"{tree}/*", "effect": "allow"},
@@ -695,6 +745,9 @@ class TierTest(unittest.TestCase):
     def claude_call(self, i=0):
         return [c for c in self.runner.calls if c[0] == "claude"][i]
 
+    def claude_call_for(self, prefix):
+        return next(c for c in self.runner.calls if c[0] == "claude" and len(c) > 2 and c[2].startswith(prefix))
+
     def test_untiered_runs_as_before_and_reads_no_issue(self):
         gh = with_pr(FakeGh())
         run(["review", "12", "--no-post"], gh)
@@ -796,7 +849,7 @@ class FixRoundTest(unittest.TestCase):
         self.runner.calls.clear()
         self.runner.results = [OK, OK]
         run(["review", "12", "--no-post", "--lean"], with_pr(FakeGh()))
-        assert_isolated(self, self.claude_call(1))
+        assert_isolated(self, next(c for c in self.runner.calls if c[0] == "claude" and c[2].startswith("/wf-review:review")))
 
     def test_claude_fix_round_runs_the_plugin_not_the_builtin(self):
         self.record()
@@ -815,6 +868,9 @@ class FixRoundTest(unittest.TestCase):
 
     def claude_call(self, i=0):
         return [c for c in self.runner.calls if c[0] == "claude"][i]
+
+    def claude_call_for(self, prefix):
+        return next(c for c in self.runner.calls if c[0] == "claude" and len(c) > 2 and c[2].startswith(prefix))
 
     def test_opencode_fix_no_post_record_names_its_variant(self):
         self.record()
@@ -835,8 +891,9 @@ class FixRoundTest(unittest.TestCase):
         self.runner.calls.clear()
         self.runner.results = [OK, OK]
         run(["review", "12", "--no-post", "--lean", "--tier", "light"], with_pr(FakeGh()))
-        self.assertEqual(self.claude_call(1)[2], "/wf-review:review 12 --no-post --out .wf-review-lean.md "
-                                                 f"--config {seen[-1]} --tier light --api rest")
+        lean_c = next(c for c in self.runner.calls if c[0] == "claude" and c[2].startswith("/wf-review:review"))
+        self.assertEqual(lean_c[2], "/wf-review:review 12 --no-post --out .wf-review-lean.md "
+                                    f"--config {seen[-1]} --tier light --api rest")
         self.runner.calls.clear()
         self.runner.results = [OK]
         run(["review", "12", "--since", "old5678", "--no-post"], with_pr(FakeGh()))
@@ -851,7 +908,7 @@ class FixRoundTest(unittest.TestCase):
 
 class HelpersTest(unittest.TestCase):
     def test_repo_from_origin(self):
-        self.assertEqual(review.repo_from_origin("https://github.com/acme/game.git"), "acme/game")
+        self.assertEqual(review.repo_from_origin("https://github.com/Taykes-Gaming/skalawick.git"), "Taykes-Gaming/skalawick")
         self.assertEqual(review.repo_from_origin("git@github.com:a/b"), "a/b")
         with self.assertRaises(WfError):
             review.repo_from_origin("")

@@ -28,8 +28,10 @@ resolve it by picking an answer.
 1. Take only an issue whose board Status is **Ready**. `Backlog` means not
    dispatch-ready (not yet groomed, or a dependency is unmerged); do not start
    it, ask on the issue.
-2. Read the body, then the cited symbols and line ranges; run `wf map
-   <symbol or path>…` (or `wf map --text <file>` on the body) on them first. Read
+2. Read the body, then the cited symbols and line ranges; if a `## Map`
+   section is already in your instructions (as `wf dispatch` provides),
+   start from it instead of re-running `wf map`, otherwise run `wf map
+   <symbol or path>…` (or `wf map --text <file>` on the body) first. Read
    a whole file only when the body says to edit most of it. A drifted
    reference is not a blocker; note the new location in the pickup comment.
 3. Read the cited doc **sections** only, never a whole document. `CLAUDE.md`

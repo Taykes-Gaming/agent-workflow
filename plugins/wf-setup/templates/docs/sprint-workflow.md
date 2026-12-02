@@ -50,6 +50,12 @@ the seat that owns it, before the seat below needs it.**
    thing: a sentence an implementer would have to choose how to read. Fix
    each in the body.
 
+   **XS fast-path:** for trivial `XS` chores (doc typos, config tweaks,
+   single-file fixes with no interface or schema change), the Slice body
+   only needs *Why*, *Design*, *Symbols*, *Tests*, and *Size · Model ·
+   Depends on* (empty *Numbers*, *Constraints*, *Docs owed*, and *Spend*
+   sections may be omitted).
+
 ## 1a. Choosing the model for an issue
 
 - The mid-tier model (e.g. Sonnet) for `XS`/`S`/`M` issues whose body can be
@@ -138,7 +144,9 @@ Check the PR template's sections **in order**, refusing on the first miss:
 
 1. `Closes #<n>` and *What changed* listing every difference from the body.
 2. *Gate*: {{GATE}} (or the `wf gate` summary lines), pasted, all green or
-   explained. Re-run `wf gate` yourself rather than re-reading the output.
+   explained. Re-run `wf gate` yourself rather than re-reading the output,
+   except on `XS` PRs where the pasted `wf gate` summary lines (or CI) are
+   already green.
 3. *Review*: `wf review <pr>` was run on the open PR (a fresh-session review,
    posted on the PR) and its comment linked; every finding is fixed in its
    own commit or declined in writing. A review by the implementer's own
@@ -179,8 +187,10 @@ issue itself: `Closes #n` is honoured only on a merge to the default branch.
 
 1. **Sweep** open issues: shipped, superseded, folded, or kept with notes.
    Record the result on the sprint-record issue.
-2. **Audit** (optional, a fresh read-only session): `/code-review` over the
-   sprint's commit range, plus the project's own invariant checks. Fix the
+2. **Audit** (standard for multi-slice sprints; optional for single-slice
+   sprints — a fresh read-only session): `/code-review` over the sprint's
+   commit range looking for cross-slice inconsistency, duplicated helpers,
+   and dead code, plus the project's own invariant checks. Fix the
    findings in a follow-up batch or file them as issues.
 3. **Metrics**: `wf spend {{ALIAS}}#<record>`, in the checkout the
    architect ran in, records the orchestrator's own spend on the record:

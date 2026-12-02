@@ -10,7 +10,8 @@ An issue is dispatch-ready when an implementer could follow it without choosing
 how to read any sentence. Fields stay in this order. If a field cannot be
 written, the issue is not ready: the missing piece is a question for the owner
 (product) or the architect (architecture), asked before dispatch, never left
-for the implementer. See docs/sprint-workflow.md §1.
+for the implementer. Trivial XS chores may omit empty Numbers, Constraints,
+Docs owed, and Spend sections. See docs/sprint-workflow.md §1.
 -->
 
 ## Why

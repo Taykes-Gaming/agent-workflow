@@ -351,7 +351,7 @@ context), caps spend and wall clock (45 minutes per run), has the run post its o
 Run it from a checkout of the PR's repo, from any session **other than the
 one that wrote the change**. Options: `--no-post` prints the findings
 instead; `--budget USD`, `--model M`, `--level low|medium|high|xhigh|max`;
-`--lean` also runs the `wf-review` plugin (install it first) for L/XL slices
+`--lean` also runs the `wf-review` plugin in parallel (install it first) for L/XL slices
 or ones touching an invariant surface. The review session loads no settings files (user, project or local) and no MCP
 servers. wf enables only the wf-review plugin, which must be installed for
 `--lean` and `--since`. User-level `env` and `apiKeyHelper` do not apply. Defaults can live in the config:
@@ -396,8 +396,9 @@ when there is none (up to 150 light, up to 800 standard, more deep):
 | standard | M | at the configured level (`high`) | correctness, spec when there is an issue or CLAUDE.md, reuse, history when there is history |
 | deep | L, XL | at `xhigh` | correctness, spec when there is an issue or CLAUDE.md, reuse, history |
 
-`--level` still wins over the tier. Without `--tier` or `tiered`, wf behaves
-as before (standard).
+`--level` still wins over the tier. `plugins/wf-setup/templates/workflow.toml`
+enables `tiered = true` by default; omitting `tiered` in an existing
+`.workflow.toml` still behaves as `standard`.
 
 **Custom lanes.** The lanes the wf-review recipe runs (under opencode, with
 `--lean`, in a fix round, or as `/wf-review:review`) are configurable per
@@ -524,8 +525,9 @@ lane_model = "anthropic/claude-haiku-4-5"
 ```
 
 `tools/review-compare.sh <pr> plugin builtin lean` is for **measuring**: it
-runs several review recipes blind on one PR and records what each cost. Runs land in
-`docs/reviews/runs/`, with a summary table printed at the end.
+runs several review recipes blind on one PR and records what each cost. The
+results, the repo caveat and the pending gate decision are in
+[`docs/reviews/comparison.md`](docs/reviews/comparison.md).
 
 ## Exit codes
 
