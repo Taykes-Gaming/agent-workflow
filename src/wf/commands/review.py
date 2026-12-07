@@ -168,6 +168,8 @@ def add_parser(sub, parents):
     p.add_argument("--lane-model", help="opencode engine: provider/model for the lanes (default: the orchestrator's)")
     p.add_argument("--tier", choices=tuple(TIERS), help="review depth; default from the issue's size when tiered")
     p.add_argument("--since", metavar="SHA|last", help="fix round: review only the commits after SHA (last: the last review)")
+    p.add_argument("--force", action="store_true",
+                   help="override already-reviewed, draft/closed, tier-skip and doc-only stops")
 
 
 def repo_from_origin(url):
@@ -268,7 +270,7 @@ def apply_tier_overrides(s, cfg, args, tier, since):
         out["opencode_model"] = over["opencode_model"]
     if "lane_model" in over and not args.lane_model:
         out["lane_model"] = over["lane_model"]
-    if over.get("skip") and not (args.level or args.engine or args.model or args.lean):
+    if over.get("skip") and not (args.force or args.level or args.engine or args.model or args.lean):
         out["skip"] = True
     if out["engine"] == "opencode":
         if args.lean or args.level or args.budget is not None:
@@ -546,12 +548,14 @@ def _check_posted(gh, repo, n, started, result, what, kept, *, marker=None, excl
                   + f". The review is in {kept}: post it with `gh pr comment {n} --body-file {kept}`")
 
 
-def _run_fix_round(s, runner, gh, repo, n, tree, head, post, keep, since, previous, common, config, branch=None):
+def _run_fix_round(s, runner, gh, repo, n, tree, head, post, keep, since, previous, common, config, branch=None,
+                   force=False):
     """The Claude engine's fix round: the wf-review plugin with --since (the built-in takes no commit range)."""
     out = ".wf-review-fix.md"
     slash = (f"/wf-review:review {n} --since {since}"
              + (f" --previous {previous}" if previous and Path(previous).is_file() else "")
-             + ("" if post else f" --no-post --out {out}") + f" --config {shlex.quote(config)} --api {s['api']}")
+             + ("" if post else f" --no-post --out {out}") + f" --config {shlex.quote(config)} --api {s['api']}"
+             + (" --force" if force else ""))
     started = _now()
     result = runner.claude(["-p", slash, *common, "Write"], cwd=tree)
     kept = _keep(keep, n, "lean-fix", result, branch)
@@ -611,7 +615,7 @@ def run(args, cfg, board):
             return
         runner.git("worktree", "add", "-q", "--detach", tree, head)
         changed = None
-        if s.get("skip_doc_only") and not args.tier and not since:
+        if s.get("skip_doc_only") and not args.tier and not since and not args.force:
             changed = runner.git("diff", "--name-only", f"{pr['base']['sha']}...{head}", cwd=tree).splitlines()
             if changed and all(_is_doc_path(f) for f in changed):
                 yield f"#{n}: skipped (doc-only PR)", {"pr": n, "skipped": "doc_only", "head": head}
@@ -629,7 +633,7 @@ def run(args, cfg, board):
                   *ISOLATION, "--disallowedTools", *DENIED_TOOLS, "--allowedTools", *(ALLOWED_TOOLS if post else READ_TOOLS)]
         if since:
             yield from _run_fix_round(s, runner, board.gh, repo, n, tree, head, post, keep, since, previous, common,
-                                      config, branch)
+                                      config, branch, force=args.force)
             return
         slash = f"/code-review {n} {level}" + (" --comment" if post else "")
         builtin_argv = ["-p", slash, *common]
@@ -652,7 +656,8 @@ def run(args, cfg, board):
             return
 
         lean_slash = (f"/wf-review:review {n}" + (" --no-post --out .wf-review-lean.md" if args.no_post else "")
-                      + f" --config {shlex.quote(config)}" + (f" --tier {tier}" if tier else "") + f" --api {s['api']}")
+                      + f" --config {shlex.quote(config)}" + (f" --tier {tier}" if tier else "") + f" --api {s['api']}"
+                      + (" --force" if args.force else ""))
         lean_argv = ["-p", lean_slash, *common, "Write"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_builtin = pool.submit(runner.claude, builtin_argv, cwd=tree)

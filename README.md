@@ -351,6 +351,7 @@ context), caps spend and wall clock (45 minutes per run), has the run post its o
 Run it from a checkout of the PR's repo, from any session **other than the
 one that wrote the change**. Options: `--no-post` prints the findings
 instead; `--budget USD`, `--model M`, `--level low|medium|high|xhigh|max`;
+`--force` passes `--force` to `/wf-review:review` (overriding `"already reviewed"` and draft/closed stops) and bypasses `skip_doc_only` and `[review.tier.<name>].skip`;
 `--lean` also runs the `wf-review` plugin in parallel (install it first) for L/XL slices
 or ones touching an invariant surface. The review session loads no settings files (user, project or local) and no MCP
 servers. wf enables only the wf-review plugin, which must be installed for

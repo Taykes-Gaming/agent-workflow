@@ -866,6 +866,30 @@ class TierTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue([c for c in self.runner.calls if c[0] == "claude"])
 
+        # --force overrides both skip_doc_only and [review.tier.<name>].skip
+        self.runner.calls.clear()
+        self.runner.changed = "README.md"
+        self.runner.results = [OK]
+        code, _, _ = run(["review", "12", "--no-post", "--force"], sized(with_pr(FakeGh()), "S"),
+                         review="tiered = true\nskip_doc_only = true\n[review.tier.light]\nskip = true\n")
+        self.assertEqual(code, 0)
+        self.assertTrue([c for c in self.runner.calls if c[0] == "claude"])
+
+    def test_force_forwarded_to_since_and_lean_slash_commands(self):
+        self.runner.results = [OK]
+        code, _, _ = run(["review", "12", "--since", "old5678", "--force", "--no-post"], with_pr(FakeGh()))
+        self.assertEqual(code, 0)
+        self.assertTrue(self.claude_call()[2].endswith(" --force"))
+
+        self.runner.calls.clear()
+        self.runner.results = [OK, OK]
+        code, _, _ = run(["review", "12", "--lean", "--force", "--no-post"], with_pr(FakeGh()))
+        self.assertEqual(code, 0)
+        builtin_c = next(c for c in self.runner.calls if c[0] == "claude" and c[2].startswith("/code-review"))
+        lean_c = next(c for c in self.runner.calls if c[0] == "claude" and c[2].startswith("/wf-review:review"))
+        self.assertNotIn("--force", builtin_c[2])
+        self.assertTrue(lean_c[2].endswith(" --force"))
+
 
 class FixRoundTest(unittest.TestCase):
     def setUp(self):
