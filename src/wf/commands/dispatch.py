@@ -238,7 +238,8 @@ def run(args, cfg, board):
     shown = cfg.show_ref(ref.repo, ref.number)
     runner, n = RUNNER, ref.number
     require_opencode(runner.version())
-    origin = repo_from_origin(runner.git("remote", "get-url", "origin"))
+    host = getattr(cfg, "host", "github.com")
+    origin = repo_from_origin(runner.git("remote", "get-url", "origin"), host=host)
     if origin.lower() != ref.repo.lower():
         raise WfError(f"wf dispatch runs from a checkout of {ref.repo}; this one is {origin}")
     common = Path(common_dir(git=runner.git))
@@ -298,7 +299,8 @@ def run(args, cfg, board):
         argv += ["--session", state["session"]]
     env = {"OPENCODE_CONFIG_CONTENT": json.dumps(opencode_config(inst, tree)),
            # the worktree's AGENTS.md or CLAUDE.md load (see house_rules); the user's Claude skills do not
-           "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS": "1"}
+           "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS": "1",
+           **({"GH_HOST": host} if host and host != "github.com" else {})}
     yield (f"{shown}: opencode {s['model']}{' ' + s['variant'] if s['variant'] else ''} running; log {log}",
            {"ref": shown, "model": s["model"], "variant": s["variant"], "log": str(log), "resume": args.resume})
 

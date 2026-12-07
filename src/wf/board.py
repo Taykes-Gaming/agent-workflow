@@ -149,6 +149,9 @@ class Board:
             self.gh.patch(f"{self.path}/items/{item.id}",
                           {"fields": [{"id": self.field(k)["id"], "value": v} for k, v in values.items()]})
 
+    def create_field(self, body):
+        return self.gh.post(f"{self.path}/fields", body)
+
     # Labels (the board ↔ label mirror) --------------------------------------
 
     def set_label(self, item, name, present):
@@ -205,7 +208,7 @@ def _item(raw, by_id):
             values[by_id[f["id"]]] = _text(f["value"])
     return Item(
         id=raw["id"],
-        repo=content["repository_url"].removeprefix(f"{API}/repos/"),
+        repo=content["repository_url"].split("/repos/", 1)[-1],
         number=content["number"],
         title=content.get("title", ""),
         state=content.get("state", "open"),
@@ -213,3 +216,215 @@ def _item(raw, by_id):
         values=values,
         created=content.get("created_at"),
     )
+
+
+_GQL_PROJECT_ORG = """
+query($login: String!, $number: Int!) {
+  organization(login: $login) { projectV2(number: $number) { id } }
+}"""
+_GQL_PROJECT_USER = """
+query($login: String!, $number: Int!) {
+  user(login: $login) { projectV2(number: $number) { id } }
+}"""
+_GQL_FIELDS = """
+query($id: ID!, $after: String) {
+  node(id: $id) {
+    ... on ProjectV2 {
+      fields(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          ... on ProjectV2FieldCommon { id name dataType }
+          ... on ProjectV2SingleSelectField { id name dataType options { id name } }
+        }
+      }
+    }
+  }
+}"""
+_GQL_ITEMS = """
+query($id: ID!, $after: String) {
+  node(id: $id) {
+    ... on ProjectV2 {
+      items(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          content {
+            ... on Issue {
+              number title state createdAt
+              repository { nameWithOwner }
+              labels(first: 100) { nodes { name } }
+            }
+          }
+          fieldValues(first: 50) {
+            nodes {
+              ... on ProjectV2ItemFieldSingleSelectValue { field { ... on ProjectV2FieldCommon { id } } name }
+              ... on ProjectV2ItemFieldNumberValue { field { ... on ProjectV2FieldCommon { id } } number }
+              ... on ProjectV2ItemFieldTextValue { field { ... on ProjectV2FieldCommon { id } } text }
+            }
+          }
+        }
+      }
+    }
+  }
+}"""
+_GQL_ADD_ITEM = """
+mutation($projectId: ID!, $contentId: ID!) {
+  addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) {
+    item { id }
+  }
+}"""
+_GQL_SET_FIELD = """
+mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: ProjectV2FieldValue!) {
+  updateProjectV2ItemFieldValue(input: {projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: $value}) {
+    projectV2Item { id }
+  }
+}"""
+_GQL_CLEAR_FIELD = """
+mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!) {
+  clearProjectV2ItemFieldValue(input: {projectId: $projectId, itemId: $itemId, fieldId: $fieldId}) {
+    projectV2Item { id }
+  }
+}"""
+_GQL_CREATE_FIELD = """
+mutation($input: CreateProjectV2FieldInput!) {
+  createProjectV2Field(input: $input) {
+    projectV2Field { ... on ProjectV2FieldCommon { id } }
+  }
+}"""
+
+
+class GraphqlBoard(Board):
+    """Projects v2 board over GraphQL, for GitHub Enterprise Server releases without the REST board routes."""
+
+    def __init__(self, gh, cfg):
+        super().__init__(gh, cfg)
+        self._pid = None
+
+    def _project_id(self):
+        if self._pid is None:
+            is_org = self.cfg.owner_type == "org"
+            q = _GQL_PROJECT_ORG if is_org else _GQL_PROJECT_USER
+            root_key = "organization" if is_org else "user"
+            data = self.gh.graphql(q, login=self.cfg.owner, number=self.cfg.number)
+            pid = ((data.get(root_key) or {}).get("projectV2") or {}).get("id")
+            if not pid:
+                raise WfError(f"project #{self.cfg.number} for {self.cfg.owner} not found")
+            self._pid = pid
+        return self._pid
+
+    def fields(self):
+        if self._fields is None:
+            out, after = [], None
+            pid = self._project_id()
+            while True:
+                data = self.gh.graphql(_GQL_FIELDS, id=pid, after=after)
+                conn = (data.get("node") or {}).get("fields") or {}
+                for n in conn.get("nodes") or []:
+                    if not n or "id" not in n:
+                        continue
+                    rec = {"id": n["id"], "name": n["name"], "data_type": (n.get("dataType") or "").lower()}
+                    if "options" in n:
+                        rec["options"] = n["options"]
+                    out.append(rec)
+                page = conn.get("pageInfo") or {}
+                if not page.get("hasNextPage"):
+                    break
+                after = page.get("endCursor")
+            self._fields = out
+        return self._fields
+
+    def items(self):
+        if self._items is None:
+            by_id = {self.field(key)["id"]: key for key in self.cfg.fields}
+            out, after = [], None
+            pid = self._project_id()
+            while True:
+                data = self.gh.graphql(_GQL_ITEMS, id=pid, after=after)
+                conn = (data.get("node") or {}).get("items") or {}
+                for node in conn.get("nodes") or []:
+                    it = _gql_item(node, by_id)
+                    if it:
+                        out.append(it)
+                page = conn.get("pageInfo") or {}
+                if not page.get("hasNextPage"):
+                    break
+                after = page.get("endCursor")
+            self._items = out
+        return self._items
+
+    def add_item(self, ref):
+        issue = self.gh.get(f"/repos/{ref.repo}/issues/{ref.number}")
+        data = self.gh.graphql(_GQL_ADD_ITEM, projectId=self._project_id(), contentId=issue["node_id"])
+        item_id = ((data.get("addProjectV2ItemById") or {}).get("item") or {}).get("id")
+        if not item_id:
+            raise WfError(f"failed to add {self.cfg.show_ref(ref.repo, ref.number)} to project")
+        it = Item(
+            id=item_id,
+            repo=ref.repo,
+            number=ref.number,
+            title=issue.get("title", ""),
+            state=issue.get("state", "open"),
+            labels=[l["name"] for l in issue.get("labels") or []],
+        )
+        self.items().append(it)
+        return it
+
+    def set_fields(self, item, values):
+        if not values:
+            return
+        pid = self._project_id()
+        for k, v in values.items():
+            f = self.field(k)
+            if v is None:
+                self.gh.graphql(_GQL_CLEAR_FIELD, projectId=pid, itemId=item.id, fieldId=f["id"])
+            else:
+                dt = (f.get("data_type") or "").lower()
+                val = {"singleSelectOptionId": v} if dt == "single_select" else (
+                    {"number": v} if dt == "number" else {"text": str(v)})
+                self.gh.graphql(_GQL_SET_FIELD, projectId=pid, itemId=item.id, fieldId=f["id"], value=val)
+
+    def create_field(self, body):
+        inp = {"projectId": self._project_id(), "dataType": body["data_type"].upper(), "name": body["name"]}
+        if "single_select_options" in body:
+            inp["singleSelectOptions"] = [
+                {"name": o["name"], "color": o.get("color", "GRAY"), "description": o.get("description", "")}
+                for o in body["single_select_options"]]
+        data = self.gh.graphql(_GQL_CREATE_FIELD, input=inp)
+        created = ((data.get("createProjectV2Field") or {}).get("projectV2Field") or {})
+        return {"id": created.get("id")}
+
+
+def _gql_item(node, by_id):
+    if not node:
+        return None
+    content = node.get("content") or {}
+    if "number" not in content or "repository" not in content:
+        return None
+    values = {}
+    for fv in (node.get("fieldValues") or {}).get("nodes") or []:
+        if not fv:
+            continue
+        fid = (fv.get("field") or {}).get("id")
+        if fid not in by_id:
+            continue
+        if "name" in fv and fv["name"] is not None:
+            values[by_id[fid]] = fv["name"]
+        elif "number" in fv and fv["number"] is not None:
+            values[by_id[fid]] = fv["number"]
+        elif "text" in fv and fv["text"] is not None:
+            values[by_id[fid]] = fv["text"]
+    return Item(
+        id=node["id"],
+        repo=content["repository"]["nameWithOwner"],
+        number=content["number"],
+        title=content.get("title", ""),
+        state=(content.get("state") or "OPEN").lower(),
+        labels=[l["name"] for l in (content.get("labels") or {}).get("nodes") or []],
+        values=values,
+        created=content.get("createdAt"),
+    )
+
+
+def make_board(gh, cfg):
+    """Returns GraphqlBoard when `[board].api` is `"graphql"`, else REST `Board`."""
+    return GraphqlBoard(gh, cfg) if getattr(cfg, "board_api", "rest") == "graphql" else Board(gh, cfg)

@@ -178,6 +178,29 @@ class ConfigTest(unittest.TestCase):
                 with self.assertRaisesRegex(WfError, pattern):
                     config.load(p)
 
+    def test_board_api_and_host(self):
+        base = CONFIG.format(owner_type="user", deploy="", review="")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.toml"
+            p.write_text(base)
+            cfg = config.load(p)
+            self.assertEqual((cfg.board_api, cfg.host), ("rest", "github.com"))
+
+            p.write_text(base.replace("number = 2", 'number = 2\napi = "graphql"\nhost = "ghe.example.com"'))
+            cfg = config.load(p)
+            self.assertEqual((cfg.board_api, cfg.host), ("graphql", "ghe.example.com"))
+
+            for line, pattern in (
+                ('api = "soap"', r'\[board\]\.api must be "rest" or "graphql"'),
+                ('host = "https://ghe.example.com"', r"\[board\]\.host must be a hostname"),
+                ('host = "ghe.example.com/path"', r"\[board\]\.host must be a hostname"),
+                ('host = "bad host"', r"\[board\]\.host must be a hostname"),
+                ('extra = "nope"', r"unknown \[board\] keys: extra"),
+            ):
+                p.write_text(base.replace("number = 2", f"number = 2\n{line}"))
+                with self.assertRaisesRegex(WfError, pattern):
+                    config.load(p)
+
 
 if __name__ == "__main__":
     unittest.main()

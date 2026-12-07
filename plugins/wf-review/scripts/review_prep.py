@@ -146,13 +146,17 @@ def history_lane(files_with_history, issue_body):
     return bool(files_with_history) or bool(_REPLACES.search(issue_body or ""))
 
 
+_GH_HOST = None
+
+
 def _gh(path, accept=None, paginate=False, optional=False):
     argv = ["gh", "api", path]
     if accept:
         argv += ["-H", f"Accept: {accept}"]
     if paginate:
         argv += ["--paginate", "--slurp"]
-    proc = subprocess.run(argv, capture_output=True, text=True)
+    env = {**os.environ, "GH_HOST": _GH_HOST} if _GH_HOST else None
+    proc = subprocess.run(argv, capture_output=True, text=True, env=env)
     if proc.returncode != 0:
         if optional:
             return None
@@ -163,11 +167,11 @@ def _gh(path, accept=None, paginate=False, optional=False):
     return [x for page in data for x in page] if paginate else data
 
 
-def _repo_from_git():
+def _repo_from_git(host="github.com"):
     url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
-    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", url)
+    m = re.search(rf"{re.escape(host)}[:/]([^/]+/[^/]+?)(?:\.git)?$", url)
     if not m:
-        sys.exit("review_prep: cannot read owner/name from `git remote get-url origin`; pass --repo")
+        sys.exit(f"review_prep: cannot read owner/name from `git remote get-url origin` for {host}; pass --repo")
     return m.group(1)
 
 
@@ -388,7 +392,11 @@ def main(argv):
     if errors:
         sys.exit("\n".join(f"review_prep: {path}: {e}" for e in errors))
     n, out_dir = a.pr, a.dir
-    repo = a.repo or _repo_from_git()
+    board = config.get("board") if isinstance(config.get("board"), dict) else {}
+    host = board.get("host") or os.environ.get("GH_HOST") or "github.com"
+    global _GH_HOST
+    _GH_HOST = host if host != "github.com" else None
+    repo = a.repo or _repo_from_git(host)
     out = Path(out_dir or Path(tempfile.gettempdir()) / "wf-review" / f"{repo.replace('/', '-')}-{n}")
     out.mkdir(parents=True, exist_ok=True)
 

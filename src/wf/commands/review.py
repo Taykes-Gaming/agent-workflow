@@ -93,9 +93,10 @@ class Runner:
     def git(self, *args, cwd=None):
         return run_git(*args, cwd=cwd)
 
-    def claude(self, argv, cwd):
+    def claude(self, argv, cwd, env=None):
+        merged = {**os.environ, **env} if env else None
         try:
-            proc = subprocess.run(["claude", *argv], capture_output=True, text=True, cwd=cwd, timeout=TIMEOUT)
+            proc = subprocess.run(["claude", *argv], capture_output=True, text=True, cwd=cwd, env=merged, timeout=TIMEOUT)
         except FileNotFoundError:
             raise WfError("claude is not installed or not on PATH") from None
         except subprocess.TimeoutExpired:
@@ -172,10 +173,10 @@ def add_parser(sub, parents):
                    help="override already-reviewed, draft/closed, tier-skip and doc-only stops")
 
 
-def repo_from_origin(url):
-    m = _ORIGIN.search(url or "")
+def repo_from_origin(url, host="github.com"):
+    m = re.search(rf"{re.escape(host)}[:/]([^/]+/[^/]+?)(?:\.git)?$", url or "")
     if not m:
-        raise WfError("wf review runs from a checkout of the PR's repo: origin is not a github.com remote")
+        raise WfError(f"wf review runs from a checkout of the PR's repo: origin is not a {host} remote")
     return m.group(1)
 
 
@@ -447,7 +448,7 @@ def opencode_config(s, tree, lanes):
 
 
 def _run_opencode(s, runner, gh, repo, n, tree, head, post, keep, config, tier=None, why=None, since=None,
-                  previous=None, branch=None):
+                  previous=None, branch=None, host="github.com"):
     # opencode resolves symlinks (macOS /var → /private/var); an unresolved path reads as outside the project
     tree = str(Path(tree).resolve())
     argv = [str(n), "--repo", repo, "--dir", str(Path(tree) / ".wf-review"), "--force"]
@@ -464,7 +465,8 @@ def _run_opencode(s, runner, gh, repo, n, tree, head, post, keep, config, tier=N
     _, assigned = lane_agents(s, lanes)
     env = {"OPENCODE_CONFIG_CONTENT": json.dumps(opencode_config(s, tree, lanes)),
            # the repo's AGENTS.md, or its CLAUDE.md (see house_rules), loads; the user's Claude skills do not
-           "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS": "1"}
+           "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS": "1",
+           **({"GH_HOST": host} if host and host != "github.com" else {})}
     # --standalone: the shared background service would ignore OPENCODE_CONFIG_CONTENT
     argv = ["run", "--standalone", "--format", "json", "--agent", "wf-review", "-m", s["opencode_model"],
             "--title", f"wf-review {repo}#{n}",
@@ -549,7 +551,7 @@ def _check_posted(gh, repo, n, started, result, what, kept, *, marker=None, excl
 
 
 def _run_fix_round(s, runner, gh, repo, n, tree, head, post, keep, since, previous, common, config, branch=None,
-                   force=False):
+                   force=False, claude_kw=None):
     """The Claude engine's fix round: the wf-review plugin with --since (the built-in takes no commit range)."""
     out = ".wf-review-fix.md"
     slash = (f"/wf-review:review {n} --since {since}"
@@ -557,7 +559,7 @@ def _run_fix_round(s, runner, gh, repo, n, tree, head, post, keep, since, previo
              + ("" if post else f" --no-post --out {out}") + f" --config {shlex.quote(config)} --api {s['api']}"
              + (" --force" if force else ""))
     started = _now()
-    result = runner.claude(["-p", slash, *common, "Write"], cwd=tree)
+    result = runner.claude(["-p", slash, *common, "Write"], cwd=tree, **(claude_kw or {}))
     kept = _keep(keep, n, "lean-fix", result, branch)
     _check(result, "fix-round review")
     if post:
@@ -580,7 +582,8 @@ def run(args, cfg, board):
     opencode_checked = s["engine"] == "opencode"
     if opencode_checked:
         require_opencode(runner.opencode_version())
-    repo = repo_from_origin(runner.git("remote", "get-url", "origin"))
+    host = getattr(cfg, "host", "github.com")
+    repo = repo_from_origin(runner.git("remote", "get-url", "origin"), host=host)
     n = args.pr
     pr = board.gh.get(f"/repos/{repo}/pulls/{n}")
     issue = linked_issue(pr.get("body"))
@@ -622,7 +625,7 @@ def run(args, cfg, board):
                 return
         if s["engine"] == "opencode":
             yield from _run_opencode(s, runner, board.gh, repo, n, tree, head, post, keep, config, tier, why, since,
-                                     previous, branch)
+                                     previous, branch, host=host)
             return
         if changed is None:
             changed = runner.git("diff", "--name-only", f"{pr['base']['sha']}...{head}", cwd=tree).splitlines()
@@ -631,15 +634,16 @@ def run(args, cfg, board):
         common = ["--output-format", "json", "--no-session-persistence", "--model", s["model"],
                   "--max-budget-usd", str(s["budget_usd"]), "--append-system-prompt", prompt,
                   *ISOLATION, "--disallowedTools", *DENIED_TOOLS, "--allowedTools", *(ALLOWED_TOOLS if post else READ_TOOLS)]
+        claude_kw = {"env": {"GH_HOST": host}} if host != "github.com" else {}
         if since:
             yield from _run_fix_round(s, runner, board.gh, repo, n, tree, head, post, keep, since, previous, common,
-                                      config, branch, force=args.force)
+                                      config, branch, force=args.force, claude_kw=claude_kw)
             return
         slash = f"/code-review {n} {level}" + (" --comment" if post else "")
         builtin_argv = ["-p", slash, *common]
         started = _now()
         if not args.lean:
-            result = runner.claude(builtin_argv, cwd=tree)
+            result = runner.claude(builtin_argv, cwd=tree, **claude_kw)
             kept = _keep(keep, n, "builtin", result, branch)
             _check(result, "review")
             if post:
@@ -660,8 +664,8 @@ def run(args, cfg, board):
                       + (" --force" if args.force else ""))
         lean_argv = ["-p", lean_slash, *common, "Write"]
         with ThreadPoolExecutor(max_workers=2) as pool:
-            f_builtin = pool.submit(runner.claude, builtin_argv, cwd=tree)
-            f_lean = pool.submit(runner.claude, lean_argv, cwd=tree)
+            f_builtin = pool.submit(runner.claude, builtin_argv, cwd=tree, **claude_kw)
+            f_lean = pool.submit(runner.claude, lean_argv, cwd=tree, **claude_kw)
             builtin_err = lean_err = None
             builtin_res = lean_res = None
             try:

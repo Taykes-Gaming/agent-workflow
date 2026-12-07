@@ -1005,6 +1005,10 @@ class HelpersTest(unittest.TestCase):
     def test_repo_from_origin(self):
         self.assertEqual(review.repo_from_origin("https://github.com/Taykes-Gaming/skalawick.git"), "Taykes-Gaming/skalawick")
         self.assertEqual(review.repo_from_origin("git@github.com:a/b"), "a/b")
+        self.assertEqual(review.repo_from_origin("https://ghe.example.com/org/app.git", host="ghe.example.com"), "org/app")
+        self.assertEqual(review.repo_from_origin("git@ghe.example.com:org/app.git", host="ghe.example.com"), "org/app")
+        with self.assertRaises(WfError):
+            review.repo_from_origin("https://github.com/org/app.git", host="ghe.example.com")
         with self.assertRaises(WfError):
             review.repo_from_origin("")
 

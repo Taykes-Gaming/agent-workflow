@@ -42,7 +42,7 @@ MODEL_FAMILY = re.compile(r"claude-([a-z]+)")
 
 # GitHub's closing keywords, before `#n`, `owner/name#n` or an issue URL.
 _CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+"
-                      r"(?:https://github\.com/([\w.-]+/[\w.-]+)/issues/|([\w.-]+/[\w.-]+)?#)(\d+)\b", re.I)
+                      r"(?:https?://[^/\s]+/([\w.-]+/[\w.-]+)/issues/|([\w.-]+/[\w.-]+)?#)(\d+)\b", re.I)
 
 
 def closing_refs(body):

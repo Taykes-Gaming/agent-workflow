@@ -97,6 +97,8 @@ api = "rest"            # rest | graphql: which GitHub API the agents may use (d
 owner = "your-org"      # login
 owner_type = "org"      # user | org  → /users/… or /orgs/…
 number = 1              # from the board URL: …/projects/<number>
+# api = "graphql"       # rest (default) | graphql: board backend (use graphql on older GHES)
+# host = "github.example.com"  # optional GHES hostname (sets GH_HOST)
 
 [repos]                 # alias → owner/name; refs are <alias>#<n>
 app = "your-org/app"
@@ -144,6 +146,7 @@ board that spans several repos needs the file in only one of them; set
 |---|---|---|
 | `api` | no | `rest` (default) or `graphql`: which GitHub API the agents may use ([REST or GraphQL](#rest-or-graphql)). |
 | `board.owner`, `board.owner_type`, `board.number` | yes | The board: `/users/<owner>/projectsV2/<n>` or `/orgs/<owner>/projectsV2/<n>`. |
+| `board.api`, `board.host` | no | `board.api`: `rest` (default) or `graphql` (GraphQL Projects v2 backend for GHES releases without REST board routes). `board.host`: GHES hostname (`GH_HOST` for `gh` and origin matching; default `github.com`). |
 | `repos.<alias>` | no | Short names for refs. `owner/name#<n>` works without one. |
 | `fields.status` … `fields.ktokens` | yes | Names of the board's fields. |
 | `fields.turns`, `fields.cache_ktokens`, `fields.review_ktokens`, `fields.deploy`, `fields.release` | no | Without `deploy`, the deploy commands fail and `merged` sets no Deploy. |
@@ -191,8 +194,10 @@ review agents in both modes, because a glob cannot tell a query from a
 mutation (shell quoting or `$(<file)` defeats a `*mutation*` deny), so
 allowing it would let a PR steer a review agent into writing.
 
-Some GitHub Enterprise Server instances lack REST routes, so `rest` mode may
-fail there; set `api = "graphql"` on those.
+Some GitHub Enterprise Server instances (e.g. GHE 3.18) lack the Projects v2
+REST routes, so `wf` itself fails there in REST mode; set `[board].api = "graphql"`
+and `[board].host = "github.example.com"` (and top-level `api = "graphql"` for
+review agents) on those.
 
 ## Refs
 

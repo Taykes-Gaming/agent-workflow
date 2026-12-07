@@ -11,7 +11,7 @@ import json
 import sys
 
 from . import config
-from .board import Board
+from .board import make_board
 from .commands import (board, checkpoint, deploy, deploy_report, dispatch, fields, gate, hook, index, logread, map, merged,
                        move, rebuild, report, review, size, spend, usage, wait)
 from .config import UsageError
@@ -60,7 +60,7 @@ def main(argv=None, gh=None):
     try:
         args = parser().parse_args(argv)
         cfg = config.load() if args.needs_config else None
-        board = Board(gh or Gh(), cfg) if cfg else None
+        board = make_board(gh or Gh(host=cfg.host), cfg) if cfg else None
         for line, record in args.run(args, cfg, board):
             if args.quiet:
                 continue

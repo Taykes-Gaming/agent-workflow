@@ -66,7 +66,7 @@ def run(args, cfg, board):
             yield (f"{body['name']}: Status is built in and cannot be created; the board lacks a field by that name, "
                    "check [fields].status"), {"field": body["name"], "created": False}
             continue
-        created = board.gh.post(f"{cfg.project_path}/fields", body)
+        created = board.create_field(body)
         board.forget_fields()  # the next lookup sees the new field
         opts = f" ({', '.join(o['name'] for o in body['single_select_options'])})" if "single_select_options" in body else ""
         yield (f"{body['name']}: created, {body['data_type']}{opts}",

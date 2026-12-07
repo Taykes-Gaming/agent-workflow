@@ -5,6 +5,8 @@ api = "{{API}}"   # rest | graphql: which GitHub API the agents may use; see the
 owner = "{{OWNER}}"         # the board owner's login
 owner_type = "{{OWNER_TYPE}}"  # user | org
 number = {{BOARD_NUMBER}}   # from the board URL: …/projects/<number>
+# api = "graphql"           # rest (default) | graphql: board backend (for GHES without REST board routes)
+# host = "github.example.com"  # optional GHES hostname (sets GH_HOST)
 
 [repos]                     # alias → owner/name; refs are <alias>#<n>
 {{ALIAS}} = "{{REPO}}"

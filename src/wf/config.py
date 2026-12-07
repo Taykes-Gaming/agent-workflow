@@ -53,6 +53,8 @@ class Config:
     labels: dict
     path: Path
     api: str = "rest"  # which GitHub API the agents may use: "rest" or "graphql" (lifts the GraphQL bans)
+    board_api: str = "rest"  # [board].api: "rest" or "graphql" (GraphqlBoard for GHES)
+    host: str = "github.com"  # [board].host: GitHub hostname (sets GH_HOST for GHES)
     review: dict = field(default_factory=dict)  # [review]: level, model, budget_usd, engine, opencode_model, lane_model, tiered, lanes, tiers; defaults in commands.review
     opencode: dict = None  # [opencode]: model, variant, base, contract; defaults in commands.dispatch
     gate: dict = None  # [gate], normalised: {steps: [step], when: {glob: [step]}, base}; step = {run, name, xml}
@@ -135,9 +137,19 @@ def load(path=None):
     if not isinstance(api, str) or api not in APIS:
         raise WfError(f'{path}: api must be "rest" or "graphql", not {api!r}')
     board = section("board")
+    unknown = set(board) - {"owner", "owner_type", "number", "api", "host"}
+    if unknown:
+        raise WfError(f"{path}: unknown [board] keys: {', '.join(sorted(unknown))}")
     owner_type = need(board, "owner_type", "[board]")
     if owner_type not in ("user", "org"):
         raise WfError(f"{path}: [board].owner_type must be \"user\" or \"org\", not {owner_type!r}")
+    board_api = board.get("api", "rest")
+    if not isinstance(board_api, str) or board_api not in APIS:
+        raise WfError(f'{path}: [board].api must be "rest" or "graphql", not {board_api!r}')
+    host = board.get("host", "github.com")
+    if (not isinstance(host, str) or not host or any(c.isspace() for c in host)
+            or "://" in host or "/" in host):
+        raise WfError(f"{path}: [board].host must be a hostname (no scheme or path), not {host!r}")
     fields = section("fields")
     for key in REQUIRED_FIELDS:
         need(fields, key, "[fields]")
@@ -204,6 +216,8 @@ def load(path=None):
         labels=labels,
         path=path,
         api=api,
+        board_api=board_api,
+        host=host,
         review=review,
         opencode=opencode,
         gate=gate,

@@ -9,6 +9,7 @@ exists for the one lookup REST cannot do (`Board.add_item`).
 """
 
 import json
+import os
 import re
 import subprocess
 
@@ -49,6 +50,11 @@ class GhError(WfError):
 
 
 class Gh:
+    host = None
+
+    def __init__(self, host=None):
+        self.host = host if (host and host != "github.com") else None
+
     def get(self, path):
         return self.call("GET", path)[0]
 
@@ -74,12 +80,17 @@ class Gh:
 
     def get_all(self, path):
         """Every element of a paginated list endpoint, following `Link: rel="next"`."""
+        api_base = f"https://{self.host}/api/v3" if self.host else API
         out = []
         while path:
             data, headers = self.call("GET", path)
             out.extend(data or [])
             m = _NEXT.search(headers.get("link", ""))
-            path = m.group(1).removeprefix(API) if m else None
+            if m:
+                nxt = m.group(1)
+                path = nxt.removeprefix(api_base) if nxt.startswith(api_base) else nxt.removeprefix(API)
+            else:
+                path = None
         return out
 
     def call(self, method, path, body=None):
@@ -93,12 +104,14 @@ class Gh:
         argv = ["gh", "api", path, "-i", "--method", method]
         if body is not None:
             argv += ["--input", "-"]
+        env = {**os.environ, "GH_HOST": self.host} if self.host else None
         try:
             proc = subprocess.run(
                 argv,
                 input=json.dumps(body) if body is not None else None,
                 capture_output=True,
                 text=True,
+                env=env,
             )
         except FileNotFoundError:
             raise GhError("gh is not installed or not on PATH") from None
