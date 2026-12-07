@@ -6,6 +6,7 @@ or the config refuses; 2 on a usage error; 124 when `wf wait` times out.
 """
 
 import argparse
+import importlib.metadata
 import json
 import sys
 
@@ -25,11 +26,28 @@ class _Parser(argparse.ArgumentParser):
         raise UsageError(message)
 
 
+def _version():
+    try:
+        dist = importlib.metadata.distribution("wf")
+    except importlib.metadata.PackageNotFoundError:
+        return "wf 0.0.0"
+    raw = dist.read_text("direct_url.json")
+    if raw:
+        try:
+            commit = ((json.loads(raw).get("vcs_info") or {}).get("commit_id") or "")
+        except json.JSONDecodeError:
+            commit = ""
+        if isinstance(commit, str) and commit:
+            return f"wf {dist.version} ({commit[:7]})"
+    return f"wf {dist.version}"
+
+
 def parser():
     common = _Parser(add_help=False)
     common.add_argument("--json", action="store_true", help="one JSON object per action on stdout")
     common.add_argument("--quiet", action="store_true", help="print errors only")
     p = _Parser(prog="wf", description="Projects v2 board commands over the GitHub REST API.")
+    p.add_argument("-V", "--version", action="version", version=_version())
     sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
     for mod in COMMANDS:
         mod.add_parser(sub, [common])
