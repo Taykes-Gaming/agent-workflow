@@ -37,9 +37,14 @@ deploy_prefix = "deploy:"
 
 [review]                    # defaults for `wf review`; uncomment keys below to override
 tiered = true               # review depth from the issue's size label (light/standard/deep)
+# skip_doc_only = true      # skip review when PR only touches docs/prose files
 # level = "high"
 # model = "opus"
 # budget_usd = 6
+# [review.tier.light]       # per-tier overrides (light | standard | deep | fix); CLI flags win
+# model = "sonnet"
+# level = "low"
+# engine = "opencode"       # or route light reviews to opencode / set skip = true
 # engine = "claude"          # or "opencode" (2.1+): the wf-review recipe under opencode
 # opencode_model = "anthropic/claude-sonnet-5-5"
 # lane_model = "anthropic/claude-haiku-4-5"

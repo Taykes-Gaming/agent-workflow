@@ -795,6 +795,77 @@ class TierTest(unittest.TestCase):
         self.assertEqual(tuple(denied), review.DENIED_TOOLS)
         self.assertIn("Bash(git * --output*)", denied)
 
+    def test_per_tier_model_and_level_override(self):
+        rev = 'tiered = true\n[review.tier.light]\nmodel = "sonnet"\nlevel = "low"\n'
+        code, _, _ = run(["review", "12", "--no-post"], sized(with_pr(FakeGh()), "S"), review=rev)
+        self.assertEqual(code, 0)
+        c = self.claude_call()
+        self.assertEqual(c[2], "/code-review 12 low")
+        self.assertEqual(c[c.index("--model") + 1], "sonnet")
+
+        # M tier keeps default opus / high
+        self.runner.calls.clear()
+        self.runner.results = [OK]
+        run(["review", "12", "--no-post"], sized(with_pr(FakeGh()), "M"), review=rev)
+        c = self.claude_call()
+        self.assertEqual(c[2], "/code-review 12 high")
+        self.assertEqual(c[c.index("--model") + 1], "opus")
+
+        # Explicit CLI flags win over tier overrides
+        self.runner.calls.clear()
+        self.runner.results = [OK]
+        run(["review", "12", "--no-post", "--model", "opus", "--level", "high"], sized(with_pr(FakeGh()), "S"), review=rev)
+        c = self.claude_call()
+        self.assertEqual(c[2], "/code-review 12 high")
+        self.assertEqual(c[c.index("--model") + 1], "opus")
+
+    def test_per_tier_engine_switch_to_opencode(self):
+        rev = ('tiered = true\n[review.tier.light]\nengine = "opencode"\n'
+               'opencode_model = "anthropic/claude-sonnet-5-5"\nlane_model = "anthropic/claude-haiku-4-5"\n')
+        code, out, err = run(["review", "12", "--no-post"], sized(with_pr(FakeGh()), "S"), review=rev)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("opencode anthropic/claude-sonnet-5-5, lanes anthropic/claude-haiku-4-5", out)
+        self.assertFalse([c for c in self.runner.calls if c[0] == "claude"])
+
+        # M tier stays on claude
+        self.runner.calls.clear()
+        self.runner.results = [OK]
+        code, _, err = run(["review", "12", "--no-post"], sized(with_pr(FakeGh()), "M"), review=rev)
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue([c for c in self.runner.calls if c[0] == "claude"])
+
+    def test_per_tier_skip(self):
+        rev = 'tiered = true\n[review.tier.light]\nskip = true\n'
+        code, out, err = run(["review", "12"], sized(with_pr(FakeGh()), "S"), review=rev)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("#12: skipped (light:", out)
+        self.assertFalse([c for c in self.runner.calls
+                          if c[0] in ("claude", "opencode") or (c[0] == "git" and c[1] in ("fetch", "worktree"))])
+
+    def test_skip_doc_only(self):
+        rev = "tiered = true\nskip_doc_only = true\n"
+        self.runner.changed = "README.md\ndocs/guide.txt"
+        code, out, err = run(["review", "12"], with_pr(FakeGh()), review=rev)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "#12: skipped (doc-only PR)\n")
+        self.assertFalse([c for c in self.runner.calls if c[0] in ("claude", "opencode")])
+
+        # Non-doc file is reviewed normally
+        self.runner.calls.clear()
+        self.runner.changed = "README.md\nsrc/wf/gh.py"
+        self.runner.results = [OK]
+        code, _, _ = run(["review", "12", "--no-post"], with_pr(FakeGh()), review=rev)
+        self.assertEqual(code, 0)
+        self.assertTrue([c for c in self.runner.calls if c[0] == "claude"])
+
+        # Explicit --tier overrides skip_doc_only
+        self.runner.calls.clear()
+        self.runner.changed = "README.md"
+        self.runner.results = [OK]
+        code, _, _ = run(["review", "12", "--no-post", "--tier", "light"], with_pr(FakeGh()), review=rev)
+        self.assertEqual(code, 0)
+        self.assertTrue([c for c in self.runner.calls if c[0] == "claude"])
+
 
 class FixRoundTest(unittest.TestCase):
     def setUp(self):

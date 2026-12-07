@@ -27,7 +27,7 @@ only when a step needs it.
 | Before every push | implementer | `wf gate`, summary lines pasted |
 | Blocked, or the issue is wrong | implementer | stop; blocked comment on the issue (§3, §6) |
 | Open the PR | implementer | PR template, `Closes #<n>`, hand-back comment, then stop |
-| Review the PR | a fresh session | `wf review <pr>` (or the `wf-review` plugin); findings fixed in their own commits or declined in writing |
+| Review the PR | a fresh session | `wf review <pr>` (respects `[review.tier.<name>]` and `skip_doc_only`; a configured skip satisfies the gate); findings fixed in their own commits or declined in writing |
 | Merge and record | architect, in the merging session | `wf merged <ref> --findings N --rounds N` (sums the PR branch's ledger: agents, then review spend apart; closes the issue) |
 | After the 4th merge in a session | architect | state comment on the sprint record; end the session; the next starts from the record (`docs/sprint-workflow.md` §2a) |
 | Asked what the sprint cost | architect | `wf spend <record>` for its own share, plus the ledger for implementers (§2a) |

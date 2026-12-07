@@ -150,7 +150,8 @@ Check the PR template's sections **in order**, refusing on the first miss:
 3. *Review*: `wf review <pr>` was run on the open PR (a fresh-session review,
    posted on the PR) and its comment linked; every finding is fixed in its
    own commit or declined in writing. A review by the implementer's own
-   session does not count.
+   session does not count. A configured `wf review` skip (`skip_doc_only` or
+   `[review.tier.<name>].skip`) satisfies this check.
 4. *Docs amended* per the body's Docs owed.
 
 A miss goes back to the same implementer agent by message; each send-back is

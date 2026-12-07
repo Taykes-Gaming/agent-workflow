@@ -400,6 +400,13 @@ when there is none (up to 150 light, up to 800 standard, more deep):
 enables `tiered = true` by default; omitting `tiered` in an existing
 `.workflow.toml` still behaves as `standard`.
 
+For faster `XS`/`S` loops, `[review]` also supports `skip_doc_only = true`
+(skips review when every changed file is `.md`, `.txt`, `.rst`, `LICENSE*`, or
+under `docs/`, unless `--tier` or `--since` is passed) and per-tier overrides
+under `[review.tier.<light|standard|deep|fix>]` (`engine`, `model`, `level`,
+`budget_usd`, `opencode_model`, `lane_model`, `skip`); explicit CLI flags
+always win. See [docs/fast-loop-spike.md](docs/fast-loop-spike.md).
+
 **Custom lanes.** The lanes the wf-review recipe runs (under opencode, with
 `--lean`, in a fix round, or as `/wf-review:review`) are configurable per
 tier. Each lane is a subagent run and adds to every review's spend; there is

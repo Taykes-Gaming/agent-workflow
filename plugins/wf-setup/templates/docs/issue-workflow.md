@@ -102,7 +102,9 @@ that you believe its acceptance criteria require.
 - The review gate is `wf review <PR number>`, run on the open PR. It runs a
   review from a **fresh session** at the PR's head and posts the findings on
   the PR. A review by the session that wrote the change does not satisfy the
-  gate.
+  gate. If `wf review` prints `skipped (doc-only PR)` or `skipped (<tier>)`
+  per `.workflow.toml`, record that in the PR's Review section—it satisfies
+  the review step.
 - Move Status to **In review** (`wf move {{ALIAS}}#<n> review`) and post the
   PR-opened comment on the issue.
 - After a fix round, review only the new commits: `wf review <PR number>

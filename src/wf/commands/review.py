@@ -237,6 +237,52 @@ def settings(cfg, args):
     return s
 
 
+def _is_doc_path(path):
+    """True for documentation/prose files (Markdown, text, reStructuredText, LICENSE, or under docs/)."""
+    lower = path.lower()
+    name = lower.rsplit("/", 1)[-1]
+    return (lower.endswith((".md", ".txt", ".rst"))
+            or lower.startswith("docs/")
+            or name == "license"
+            or name.startswith("license."))
+
+
+def apply_tier_overrides(s, cfg, args, tier, since):
+    """Apply `[review.tier.<tier|fix>]` overrides without clobbering explicit CLI flags."""
+    key = "fix" if since else tier
+    if not key:
+        return s
+    over = ((cfg.review.get("tier") or {}).get(key))
+    if not over:
+        return s
+    out = dict(s)
+    if "engine" in over and not args.engine:
+        out["engine"] = over["engine"]
+    if "model" in over and not args.model:
+        out["model"] = over["model"]
+    if "level" in over and not args.level:
+        out["level"] = over["level"]
+    if "budget_usd" in over and args.budget is None:
+        out["budget_usd"] = over["budget_usd"]
+    if "opencode_model" in over and not args.model:
+        out["opencode_model"] = over["opencode_model"]
+    if "lane_model" in over and not args.lane_model:
+        out["lane_model"] = over["lane_model"]
+    if over.get("skip") and not (args.level or args.engine or args.model or args.lean):
+        out["skip"] = True
+    if out["engine"] == "opencode":
+        if args.lean or args.level or args.budget is not None:
+            raise UsageError("--lean, --level and --budget apply to the claude engine; opencode runs the wf-review recipe")
+        if args.model:
+            out["opencode_model"] = args.model
+        if args.lane_model:
+            out["lane_model"] = args.lane_model
+        for k in ("opencode_model", "lane_model"):
+            if out[k] and "/" not in out[k]:
+                raise UsageError(f"opencode models are provider/model (see `opencode models`), not '{out[k]}'")
+    return out
+
+
 def choose_tier(s, args, gh, repo, issue, pr, size_prefix):
     """(tier, why) from --tier, else from the linked issue's size label or the diff size when tiered (review_prep's
     tier_by_size, the rule a standalone prep applies); else (None, None)."""
@@ -527,7 +573,8 @@ def _run_fix_round(s, runner, gh, repo, n, tree, head, post, keep, since, previo
 def run(args, cfg, board):
     s = settings(cfg, args)
     runner = RUNNER
-    if s["engine"] == "opencode":
+    opencode_checked = s["engine"] == "opencode"
+    if opencode_checked:
         require_opencode(runner.opencode_version())
     repo = repo_from_origin(runner.git("remote", "get-url", "origin"))
     n = args.pr
@@ -538,7 +585,16 @@ def run(args, cfg, board):
     post = not args.no_post
     since, previous = resolve_since(args, keep, n)
     tier, why = (None, None) if since else choose_tier(s, args, board.gh, repo, issue, pr, cfg.labels["size_prefix"])
-    level = args.level or (TIERS[tier]["level"] if tier else None) or s["level"]
+    s = apply_tier_overrides(s, cfg, args, tier, since)
+    if s.get("skip"):
+        label = f"{tier}: {why}" if tier else ("fix round" if since else "configured skip")
+        yield (f"#{n}: skipped ({label})",
+               {"pr": n, "tier": tier, "skipped": "tier", "head": (pr.get("head") or {}).get("sha")})
+        return
+    if s["engine"] == "opencode" and not opencode_checked:
+        require_opencode(runner.opencode_version())
+    tier_level = ((cfg.review.get("tier") or {}).get(tier or "", {}).get("level"))
+    level = args.level or tier_level or (TIERS[tier]["level"] if tier else None) or s["level"]
     # prep runs in the PR's worktree, so it is told which config file wf read
     config = os.path.abspath(cfg.path)
 
@@ -554,11 +610,18 @@ def run(args, cfg, board):
             yield f"#{n}: no commits since {since[:7]}; nothing to review", {"pr": n, "since": since, "head": head}
             return
         runner.git("worktree", "add", "-q", "--detach", tree, head)
+        changed = None
+        if s.get("skip_doc_only") and not args.tier and not since:
+            changed = runner.git("diff", "--name-only", f"{pr['base']['sha']}...{head}", cwd=tree).splitlines()
+            if changed and all(_is_doc_path(f) for f in changed):
+                yield f"#{n}: skipped (doc-only PR)", {"pr": n, "skipped": "doc_only", "head": head}
+                return
         if s["engine"] == "opencode":
             yield from _run_opencode(s, runner, board.gh, repo, n, tree, head, post, keep, config, tier, why, since,
                                      previous, branch)
             return
-        changed = runner.git("diff", "--name-only", f"{pr['base']['sha']}...{head}", cwd=tree).splitlines()
+        if changed is None:
+            changed = runner.git("diff", "--name-only", f"{pr['base']['sha']}...{head}", cwd=tree).splitlines()
         prompt = system_prompt(repo, n, issue, claude_md_paths(tree, changed))
 
         common = ["--output-format", "json", "--no-session-persistence", "--model", s["model"],

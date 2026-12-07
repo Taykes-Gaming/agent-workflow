@@ -22,6 +22,7 @@ OPTIONAL_FIELDS = ("turns", "cache_ktokens", "review_ktokens", "deploy", "releas
 LEVELS = ("low", "medium", "high", "xhigh", "max")  # wf review --level
 APIS = ("rest", "graphql")  # the top-level `api`
 ENGINES = ("claude", "opencode")  # wf review --engine
+TIER_OVERRIDE_KEYS = ("engine", "model", "level", "budget_usd", "opencode_model", "lane_model", "skip")
 OPENCODE_KEYS = ("model", "variant", "base", "contract")  # [opencode], for wf dispatch
 GATE_KEYS = ("steps", "when", "base")  # [gate], for wf gate
 MAP_KEYS = ("budget", "scip", "index", "languages", "base", "env", "common")  # [map], for wf map / wf index
@@ -162,7 +163,7 @@ def load(path=None):
         raise WfError(f"{path}: [review] must be a table")
     review = dict(raw.get("review") or {})
     unknown = set(review) - {"level", "model", "budget_usd", "engine", "opencode_model", "lane_model", "tiered",
-                             "lanes", "tiers"}
+                             "skip_doc_only", "tier", "lanes", "tiers"}
     if unknown:
         raise WfError(f"{path}: unknown [review] keys: {', '.join(sorted(unknown))}")
     if "budget_usd" in review and not _number(review["budget_usd"], above=0):
@@ -174,8 +175,12 @@ def load(path=None):
         raise WfError(f"{path}: [review].level must be one of {', '.join(LEVELS)}")
     if not isinstance(review.get("tiered", False), bool):
         raise WfError(f"{path}: [review].tiered must be true or false")
+    if not isinstance(review.get("skip_doc_only", False), bool):
+        raise WfError(f"{path}: [review].skip_doc_only must be true or false")
     if review.get("engine", "claude") not in ENGINES:
         raise WfError(f"{path}: [review].engine must be claude or opencode")
+    if "tier" in review:
+        review["tier"] = _review_tier(review["tier"], path)
     if "lanes" in review or "tiers" in review:
         errors = review_prep().lane_config_errors(review)
         if errors:
@@ -205,6 +210,39 @@ def load(path=None):
         map=map_,
         wait=wait,
     )
+
+
+def _review_tier(raw, path):
+    """[review.tier] checked: maps tier name (light/standard/deep/fix) to per-tier review overrides."""
+    tier_names = ("light", "standard", "deep", "fix")
+    if not isinstance(raw, dict):
+        raise WfError(f"{path}: [review.tier] must be a table")
+    out = {}
+    for name, table in raw.items():
+        where = f"[review.tier.{name}]"
+        if name not in tier_names:
+            raise WfError(f"{path}: unknown {where}: tier must be one of {', '.join(tier_names)}")
+        if not isinstance(table, dict):
+            raise WfError(f"{path}: {where} must be a table")
+        unknown = set(table) - set(TIER_OVERRIDE_KEYS)
+        if unknown:
+            raise WfError(f"{path}: unknown {where} keys: {', '.join(sorted(unknown))}")
+        if "engine" in table and table["engine"] not in ENGINES:
+            raise WfError(f"{path}: {where}.engine must be claude or opencode")
+        if "level" in table and table["level"] not in LEVELS:
+            raise WfError(f"{path}: {where}.level must be one of {', '.join(LEVELS)}")
+        if "budget_usd" in table and not _number(table["budget_usd"], above=0):
+            raise WfError(f"{path}: {where}.budget_usd must be a positive number")
+        for key in ("model", "opencode_model", "lane_model"):
+            if key in table and not (isinstance(table[key], str) and table[key].strip()):
+                raise WfError(f"{path}: {where}.{key} must be a non-empty string")
+        for key in ("opencode_model", "lane_model"):
+            if key in table and "/" not in table[key]:
+                raise WfError(f"{path}: {where}.{key} must be provider/model, not {table[key]!r}")
+        if "skip" in table and not isinstance(table["skip"], bool):
+            raise WfError(f"{path}: {where}.skip must be true or false")
+        out[name] = dict(table)
+    return out
 
 
 def _number(value, above=None, at_least=None, at_most=None, integer=False):

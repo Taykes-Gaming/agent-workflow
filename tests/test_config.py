@@ -150,6 +150,34 @@ class ConfigTest(unittest.TestCase):
                 '[review.lanes.security]\nbrief = "Find injection."\n[review.tiers]\ndeep = ["correctness", "security"]\n')))
             self.assertEqual(config.load(p).review["tiers"], {"deep": ["correctness", "security"]})
 
+    def test_review_tier_overrides_and_skip_doc_only(self):
+        good = ('[review]\ntiered = true\nskip_doc_only = true\n'
+                '[review.tier.light]\nengine = "opencode"\nopencode_model = "anthropic/claude-sonnet-5-5"\n'
+                'lane_model = "anthropic/claude-haiku-4-5"\nskip = false\n'
+                '[review.tier.deep]\nmodel = "opus"\nlevel = "max"\nbudget_usd = 8\n')
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.toml"
+            p.write_text(CONFIG.format(owner_type="user", deploy="", review=good))
+            cfg = config.load(p)
+            self.assertTrue(cfg.review["skip_doc_only"])
+            self.assertEqual(cfg.review["tier"]["light"]["engine"], "opencode")
+            self.assertEqual(cfg.review["tier"]["deep"]["budget_usd"], 8)
+
+            bad = {
+                '[review]\nskip_doc_only = "yes"\n': r"\[review\]\.skip_doc_only must be true or false",
+                '[review.tier.bogus]\nmodel = "sonnet"\n': r"unknown \[review\.tier\.bogus\]",
+                '[review.tier.light]\nfoo = 1\n': r"unknown \[review\.tier\.light\] keys: foo",
+                '[review.tier.light]\nengine = "codex"\n': r"\[review\.tier\.light\]\.engine must be claude or opencode",
+                '[review.tier.light]\nlevel = "extreme"\n': r"\[review\.tier\.light\]\.level must be one of",
+                '[review.tier.light]\nbudget_usd = 0\n': r"\[review\.tier\.light\]\.budget_usd must be a positive number",
+                '[review.tier.light]\nopencode_model = "sonnet"\n': r"\[review\.tier\.light\]\.opencode_model must be provider/model",
+                '[review.tier.light]\nskip = "true"\n': r"\[review\.tier\.light\]\.skip must be true or false",
+            }
+            for rev, pattern in bad.items():
+                p.write_text(CONFIG.format(owner_type="user", deploy="", review=rev))
+                with self.assertRaisesRegex(WfError, pattern):
+                    config.load(p)
+
 
 if __name__ == "__main__":
     unittest.main()
