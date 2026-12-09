@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import tempfile
+from pathlib import Path
 
 from .gh import WfError
 
@@ -108,3 +109,14 @@ def opencode_result(events, model, export, seconds):
             "modelUsage": usage, "duration_ms": int(seconds * 1000),
             "subagent_stats": {"spawned": len(lanes), "unpriced": unpriced, "background": background},
             "engine": "opencode"}
+
+
+def rules(action, *pairs):
+    """opencode's ordered permission rules for one action, from (resource, effect) pairs."""
+    return [{"action": action, "resource": resource, "effect": effect} for resource, effect in pairs]
+
+
+def house_rules(tree):
+    """The worktree's CLAUDE.md when it has no AGENTS.md: opencode 2 reads AGENTS.md only, so it is named here."""
+    root = Path(tree)
+    return [str(root / "CLAUDE.md")] if (root / "CLAUDE.md").is_file() and not (root / "AGENTS.md").is_file() else []

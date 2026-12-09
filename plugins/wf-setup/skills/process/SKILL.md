@@ -18,7 +18,7 @@ only when a step needs it.
 | Owner gives feedback | architect | `gh issue create`, `wf move <ref> backlog`, reply with its number (`docs/sprint-workflow.md` §1b) |
 | Pick an issue whose Status is Ready | architect | `wf board` |
 | Dispatch it | architect | Agent tool with the `implementer` agent, or `wf dispatch <ref> --engine opencode` |
-| Pick up: read the body and the files it cites | implementer | use pre-injected `## Map` if present, else `wf map <symbol or path>…`; `wf move <ref> progress` |
+| Pick up: read the body and the files it cites | implementer | use pre-injected `## Map` if present, else `wf map <symbol or path>…`; read symbols with `wf show <path:symbol>…`; `wf move <ref> progress` |
 | Branch `claude/<n>-<slug>` from the base, in a worktree | implementer | `git fetch && git checkout -B <branch> origin/<base>` |
 | After each phase | implementer | `wf checkpoint "<phase> done; next <phase>"` (first read on resume) |
 | Wait on anything long (a batch, a capture, a build, a job) | implementer | `wf wait --run "<cmd>" --until "<regex>"`, or `wf wait <preset>`; never sleep and reread |

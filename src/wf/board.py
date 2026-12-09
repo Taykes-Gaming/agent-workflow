@@ -273,18 +273,6 @@ mutation($projectId: ID!, $contentId: ID!) {
     item { id }
   }
 }"""
-_GQL_SET_FIELD = """
-mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: ProjectV2FieldValue!) {
-  updateProjectV2ItemFieldValue(input: {projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: $value}) {
-    projectV2Item { id }
-  }
-}"""
-_GQL_CLEAR_FIELD = """
-mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!) {
-  clearProjectV2ItemFieldValue(input: {projectId: $projectId, itemId: $itemId, fieldId: $fieldId}) {
-    projectV2Item { id }
-  }
-}"""
 _GQL_CREATE_FIELD = """
 mutation($input: CreateProjectV2FieldInput!) {
   createProjectV2Field(input: $input) {
@@ -373,15 +361,23 @@ class GraphqlBoard(Board):
         if not values:
             return
         pid = self._project_id()
-        for k, v in values.items():
+        decls = ["$projectId: ID!", "$itemId: ID!"]
+        ops = []
+        variables = {"projectId": pid, "itemId": item.id}
+        for i, (k, v) in enumerate(values.items()):
             f = self.field(k)
+            decls.append(f"$f{i}: ID!")
+            variables[f"f{i}"] = f["id"]
             if v is None:
-                self.gh.graphql(_GQL_CLEAR_FIELD, projectId=pid, itemId=item.id, fieldId=f["id"])
+                ops.append(f"f{i}: clearProjectV2ItemFieldValue(input: {{projectId: $projectId, itemId: $itemId, fieldId: $f{i}}}) {{ projectV2Item {{ id }} }}")
             else:
                 dt = (f.get("data_type") or "").lower()
-                val = {"singleSelectOptionId": v} if dt == "single_select" else (
+                decls.append(f"$v{i}: ProjectV2FieldValue!")
+                variables[f"v{i}"] = {"singleSelectOptionId": v} if dt == "single_select" else (
                     {"number": v} if dt == "number" else {"text": str(v)})
-                self.gh.graphql(_GQL_SET_FIELD, projectId=pid, itemId=item.id, fieldId=f["id"], value=val)
+                ops.append(f"f{i}: updateProjectV2ItemFieldValue(input: {{projectId: $projectId, itemId: $itemId, fieldId: $f{i}, value: $v{i}}}) {{ projectV2Item {{ id }} }}")
+        query = f"mutation({', '.join(decls)}) {{\n  " + "\n  ".join(ops) + "\n}"
+        self.gh.graphql(query, **variables)
 
     def create_field(self, body):
         inp = {"projectId": self._project_id(), "dataType": body["data_type"].upper(), "name": body["name"]}

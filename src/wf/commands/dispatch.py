@@ -28,11 +28,11 @@ from pathlib import Path
 
 from .. import ledger, reads
 from ..cache import prune
-from ..gh import common_dir, run_git
-from ..opencode import export_session, opencode_result, opencode_version, require_opencode
+from ..gh import common_dir, repo_from_origin, run_git
+from ..opencode import export_session, house_rules, opencode_result, opencode_version, require_opencode, rules
 from . import DEFAULT_BASE, UsageError, WfError, board_model, frontmatter_stripped
 from . import checkpoint, wait
-from .review import house_rules, repo_from_origin, rules, usage_tokens
+from .review import usage_tokens
 
 ENGINES = ("opencode",)  # the Claude seat is the Agent tool's `implementer`, not a wf command
 DEFAULTS = {"model": "anthropic/claude-sonnet-5-5", "variant": None, "base": DEFAULT_BASE,

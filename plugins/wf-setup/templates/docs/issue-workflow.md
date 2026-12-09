@@ -31,8 +31,10 @@ resolve it by picking an answer.
 2. Read the body, then the cited symbols and line ranges; if a `## Map`
    section is already in your instructions (as `wf dispatch` provides),
    start from it instead of re-running `wf map`, otherwise run `wf map
-   <symbol or path>…` (or `wf map --text <file>` on the body) first. Read
-   a whole file only when the body says to edit most of it. A drifted
+   <symbol or path>…` (or `wf map --text <file>` on the body) first. Use
+   `wf show <path:symbol>…` (or `Read` with `offset`/`limit` from the map's
+   `start-end` ranges) to inspect only the symbols you need; read a whole
+   file only when it is short or the body says to edit most of it. A drifted
    reference is not a blocker; note the new location in the pickup comment.
 3. Read the cited doc **sections** only, never a whole document. `CLAUDE.md`
    is read once, if the repository has one.

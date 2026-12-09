@@ -143,9 +143,8 @@ class GraphqlBoardTest(unittest.TestCase):
             ]}}},
             {"node": {"items": {"pageInfo": {"hasNextPage": False}, "nodes": []}}},
             {"addProjectV2ItemById": {"item": {"id": "PVTI_99"}}},
-            {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "PVTI_99"}}},
-            {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "PVTI_99"}}},
-            {"clearProjectV2ItemFieldValue": {"projectV2Item": {"id": "PVTI_99"}}},
+            {"f0": {"projectV2Item": {"id": "PVTI_99"}}, "f1": {"projectV2Item": {"id": "PVTI_99"}},
+             "f2": {"projectV2Item": {"id": "PVTI_99"}}},
             {"createProjectV2Field": {"projectV2Field": {"id": "F_NEW"}}},
         ]
         b = GraphqlBoard(gh, _cfg())
@@ -154,11 +153,11 @@ class GraphqlBoardTest(unittest.TestCase):
         b.set_fields(it, {"status": "O_RDY", "ktokens": 15, "release": None})
         created = b.create_field({"name": "Turns", "data_type": "number"})
         self.assertEqual(created, {"id": "F_NEW"})
-        gql_vars = [c[2] for c in gh.calls if c[0] == "GQL"]
-        self.assertEqual(gql_vars[-4]["value"], {"singleSelectOptionId": "O_RDY"})
-        self.assertEqual(gql_vars[-3]["value"], {"number": 15})
-        self.assertEqual(gql_vars[-2]["fieldId"], "F_RL")
-        self.assertEqual(gql_vars[-1]["input"], {"projectId": "PVT_1", "dataType": "NUMBER", "name": "Turns"})
+        gql_calls = [c for c in gh.calls if c[0] == "GQL"]
+        self.assertEqual(gql_calls[-2][2]["v0"], {"singleSelectOptionId": "O_RDY"})
+        self.assertEqual(gql_calls[-2][2]["v1"], {"number": 15})
+        self.assertEqual(gql_calls[-2][2]["f2"], "F_RL")
+        self.assertEqual(gql_calls[-1][2]["input"], {"projectId": "PVT_1", "dataType": "NUMBER", "name": "Turns"})
 
     def test_missing_project_raises_wf_error(self):
         gh = FakeGqlGh()

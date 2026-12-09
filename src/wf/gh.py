@@ -37,6 +37,13 @@ def branch_file(branch):
     return branch.replace("/", "-")
 
 
+def repo_from_origin(url, host="github.com"):
+    m = re.search(rf"{re.escape(host)}[:/]([^/]+/[^/]+?)(?:\.git)?$", url or "")
+    if not m:
+        raise WfError(f"wf review runs from a checkout of the PR's repo: origin is not a {host} remote")
+    return m.group(1)
+
+
 class WfError(Exception):
     """An error reported to the user as `wf: <message>`, exit 1."""
 

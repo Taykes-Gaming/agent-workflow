@@ -50,8 +50,8 @@ from pathlib import Path
 from .. import ledger
 from ..cache import prune
 from ..config import ASSETS, ENGINES, LEVELS, review_prep
-from ..gh import common_dir, run_git
-from ..opencode import MARKER, export_session, opencode_result, opencode_version, require_opencode
+from ..gh import common_dir, repo_from_origin, run_git
+from ..opencode import MARKER, export_session, house_rules, opencode_result, opencode_version, require_opencode, rules
 from . import UsageError, WfError, closing_refs, frontmatter_stripped
 
 DEFAULTS = {"level": "high", "model": "opus", "budget_usd": 6, "engine": "claude",
@@ -84,7 +84,6 @@ DENIED_TOOLS = ("Bash(git * --output*)", "Bash(ast-grep * -U*)", "Bash(ast-grep 
                 # --web/-w opens a browser on the reviewer's machine
                 "Bash(gh pr view *--web*)", "Bash(gh pr view *-w*)",
                 "Bash(gh issue view *--web*)", "Bash(gh issue view *-w*)")
-_ORIGIN = re.compile(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$")
 
 
 class Runner:
@@ -171,13 +170,6 @@ def add_parser(sub, parents):
     p.add_argument("--since", metavar="SHA|last", help="fix round: review only the commits after SHA (last: the last review)")
     p.add_argument("--force", action="store_true",
                    help="override already-reviewed, draft/closed, tier-skip and doc-only stops")
-
-
-def repo_from_origin(url, host="github.com"):
-    m = re.search(rf"{re.escape(host)}[:/]([^/]+/[^/]+?)(?:\.git)?$", url or "")
-    if not m:
-        raise WfError(f"wf review runs from a checkout of the PR's repo: origin is not a {host} remote")
-    return m.group(1)
 
 
 def linked_issue(body):
@@ -377,11 +369,6 @@ def _keep(keep, n, variant, result, branch=None):
     return md
 
 
-def rules(action, *pairs):
-    """opencode's ordered permission rules for one action, from (resource, effect) pairs."""
-    return [{"action": action, "resource": resource, "effect": effect} for resource, effect in pairs]
-
-
 def _permissions(launches, tree, api):
     """Read anything in the checkout, a few read-only git and REST commands, and launch the subagents named in
     `launches`; nothing else. A rule set to `ask` auto-rejects in a headless run and ends it, so everything is
@@ -409,12 +396,6 @@ def _permissions(launches, tree, api):
         *rules("external_directory", ("*", "deny"), (f"{tree}/*", "allow"),
                (f"{data}/opencode/tool-output/*", "allow"), (f"{tempfile.gettempdir()}/opencode/*", "allow")),
     ]
-
-
-def house_rules(tree):
-    """The worktree's CLAUDE.md when it has no AGENTS.md: opencode 2 reads AGENTS.md only, so it is named here."""
-    root = Path(tree)
-    return [str(root / "CLAUDE.md")] if (root / "CLAUDE.md").is_file() and not (root / "AGENTS.md").is_file() else []
 
 
 def lane_agents(s, lanes):

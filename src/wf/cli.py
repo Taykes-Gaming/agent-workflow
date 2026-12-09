@@ -13,12 +13,12 @@ import sys
 from . import config
 from .board import make_board
 from .commands import (board, checkpoint, deploy, deploy_report, dispatch, fields, gate, hook, index, logread, map, merged,
-                       move, rebuild, report, review, size, spend, usage, wait)
+                       move, rebuild, report, review, show, size, spend, usage, wait)
 from .config import UsageError
 from .gh import Gh, WfError
 
 COMMANDS = (move, merged, deploy, size, board, fields, report, deploy_report, rebuild, review, dispatch, gate, checkpoint, usage,
-            spend, hook, map, index, wait, logread)
+            spend, hook, map, show, index, wait, logread)
 
 
 class _Parser(argparse.ArgumentParser):

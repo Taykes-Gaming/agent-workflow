@@ -31,14 +31,21 @@ The alternatives considered, and why this one:
 $ wf map Board --budget 400
 # wf map: 32 of 453 definitions from 1 seed, ~389 tokens, identifier-seeded, source ast-grep
 src/wf/board.py
-    39 class Board:
-    49 def fields(self):
-    54 def field(self, key):
-    74 def items(self):
+  40-188 class Board:
+  50-53 def fields(self):
+  64-71 def field(self, key):
+  84-93 def items(self):
 src/wf/gh.py
-    19 class WfError(Exception):
-    32 def get(self, path):
+  39-40 class WfError(Exception):
+  55-56 def get(self, path):
 …
+```
+
+To inspect only the symbols you need instead of reading a whole file, pass
+the targets to `wf show`:
+
+```
+$ wf show src/wf/board.py:Board.fields --imports
 ```
 
 1. **Extract.** Every tracked source file (`[map].languages`, default all
@@ -49,7 +56,7 @@ src/wf/gh.py
    `<git-common-dir>/wf-map/<sha>-<languages>.json`; files the working tree
    has changed are re-extracted alone on each run and never cached. The cache keeps the 10 most recently used
    maps.
-   A Unity project with 365 C# files and 5,100 definitions: 2.5 s cold, 1 s warm.
+   Skalawick (365 C# files, 5,100 definitions): 2.5 s cold, 1 s warm.
 2. **Graph.** A node per definition and per file; an edge from each
    definition in a file (or the file, when it defines nothing) to every
    definition *in another file of the same language* that an identifier in
@@ -140,7 +147,7 @@ A file edited since `wf index` takes the fresh ast-grep extraction, since
 the index's line numbers no longer match it. The header says how the
 files split: `source scip (120 files) + ast-grep (245 files)`. An index that
 replaced ast-grep wholesale lost every file it did not cover; that was the
-first trial on a Unity project.
+first Skalawick trial.
 
 **Kinds come from the symbol.** scip-dotnet and scip-python set no
 `SymbolInformation.kind`, so the reader takes a definition's kind from the
@@ -161,7 +168,7 @@ repository still gets resolved references. Unity can write the csproj set
 headless (`-batchmode -quit -executeMethod` calling the editor's project
 sync, as an IDE package does on open). Once a step like that exists,
 `[map].index` can point scip-dotnet at those files, e.g.
-`{ run = "scip-dotnet index MyGame.sln", out = "index.scip" }`. Not built
+`{ run = "scip-dotnet index Skalawick.sln", out = "index.scip" }`. Not built
 here.
 
 ## What to measure

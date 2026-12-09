@@ -644,3 +644,25 @@ class IndexCommandTest(unittest.TestCase):
         code, _, err = self.run_index(IndexRunner(self.top), '[map]\nindex = ["scip-python a.scip"]\nscip = ["a.scip", "b.scip"]')
         self.assertEqual(code, 1)
         self.assertIn("b.scip not written", err)
+
+    def test_render_includes_end_line_ranges(self):
+        g = codemap.Graph(
+            defs=[{"name": "Board", "kind": "class", "file": "a.py", "line": 10, "end_line": 45, "sig": "class Board:"},
+                  {"name": "ping", "kind": "def", "file": "a.py", "line": 50, "sig": "def ping():"}],
+            files=["a.py"], edges={}, source="ast-grep",
+        )
+        text, count = codemap.render(g, [0, 1], 500)
+        self.assertEqual(count, 2)
+        self.assertEqual(text.splitlines(), ["a.py", "  10-45 class Board:", "    50 def ping():"])
+
+    def test_extract_records_end_line_from_ast_grep_range(self):
+        class RangeRunner(FakeRunner):
+            def ast_grep(self, rules, paths):
+                return [{
+                    "file": "src/board.py",
+                    "range": {"start": {"line": 0}, "end": {"line": 2}},
+                    "ruleId": "python:class",
+                    "metaVariables": {"single": {"NAME": {"text": "Board"}}},
+                }]
+        per_file = codemap.extract(["src/board.py"], ["python"], RangeRunner())
+        self.assertEqual(per_file["src/board.py"]["defs"][0]["end_line"], 3)

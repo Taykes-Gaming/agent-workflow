@@ -86,8 +86,8 @@ def _rules(languages):
         ag, _, kinds = LANGUAGES[lang]
         names = ", ".join("{kind: %s}" % k for k in NAME_KINDS[lang])
         for kind, label in kinds.items():
-            out.append(f"id: {lang}:{label}\nlanguage: {ag}\nrule:\n  any: [{names}]\n"
-                       f"  inside: {{field: name, kind: {kind}}}")
+            out.append(f"id: {lang}:{label}\nlanguage: {ag}\nrule:\n  kind: {kind}\n"
+                       f"  has: {{field: name, all: [{{any: [{names}]}}, {{pattern: $NAME}}]}}")
     return "\n---\n".join(out)
 
 
@@ -177,12 +177,20 @@ def extract(files, languages, runner=RUNNER):
     texts = {f: runner.read(f) for f in files}
     seen = set()
     for m in (runner.ast_grep(_rules(languages), files) if files else []):
-        f, line = m["file"], m["range"]["start"]["line"] + 1
-        if (f, line, m["text"]) in seen or f not in per_file:
+        f = m["file"]
+        rng = m.get("range") or {}
+        line = (rng.get("start") or {}).get("line", 0) + 1
+        end = rng.get("end")
+        end_line = end["line"] + 1 if isinstance(end, dict) and "line" in end else None
+        name = (((m.get("metaVariables") or {}).get("single") or {}).get("NAME") or {}).get("text") or m.get("text", "")
+        if (f, line, name) in seen or f not in per_file:
             continue
-        seen.add((f, line, m["text"]))
-        per_file[f]["defs"].append({"name": m["text"], "kind": m["ruleId"].split(":", 1)[1], "line": line,
-                                    "sig": _sig(texts[f].splitlines(), line)})
+        seen.add((f, line, name))
+        entry = {"name": name, "kind": m["ruleId"].split(":", 1)[1], "line": line,
+                 "sig": _sig(texts[f].splitlines(), line)}
+        if end_line and end_line > line:
+            entry["end_line"] = end_line
+        per_file[f]["defs"].append(entry)
     for f in files:
         per_file[f]["defs"].sort(key=lambda d: d["line"])
         counts = per_file[f]["idents"]
@@ -669,6 +677,10 @@ def tokens(text):
     return int(len(text) / CHARS_PER_TOKEN) + 1
 
 
+def _line_span(d):
+    return f"{d['line']}-{d['end_line']}" if d.get("end_line") and d["end_line"] > d["line"] else f"{d['line']:>4}"
+
+
 def render(g, order, budget):
     """The top-ranked definitions grouped by file, as many as fit `budget` tokens; returns (text, count)."""
     def layout(k):
@@ -679,8 +691,9 @@ def render(g, order, budget):
             if not ids:
                 continue
             lines.append(f)
-            lines.extend(f"  {g.defs[i]['line']:>4} {g.defs[i]['sig'] or g.defs[i]['kind'] + ' ' + g.defs[i]['name']}"
-                         for i in ids)
+            lines.extend(
+                f"  {_line_span(g.defs[i])} {g.defs[i]['sig'] or g.defs[i]['kind'] + ' ' + g.defs[i]['name']}"
+                for i in ids)
         return "\n".join(lines)
     lo, hi = 0, len(order)
     while lo < hi:
