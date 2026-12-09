@@ -136,13 +136,44 @@ class WaitTest(unittest.TestCase):
     def test_needs_exactly_one_target_and_an_until(self):
         code, _, err = main(["wait", "--until", "x"])
         self.assertEqual(code, 2)
-        self.assertIn("exactly one of --file, --run or --resume", err)
+        self.assertIn("at least one of --file, --run, --pid or --resume", err)
         code, _, err = main(["wait", "--file", "a", "--run", "b", "--until", "x"])
         self.assertEqual(code, 2)
         code, _, err = main(["wait", "--file", "a"])
         self.assertEqual((code, "needs --until" in err), (2, True))
         code, _, err = main(["wait", "--file", "a", "--until", "("])
         self.assertEqual((code, "--until is not a regex" in err), (2, True))
+
+    def test_wait_pid_alone_and_with_file(self):
+        import subprocess
+        import sys
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.1)"])
+        code, out, err = main(["wait", "--pid", str(p.pid), "--timeout", "5s"])
+        p.wait()
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"wait: pid {p.pid} exited", out)
+
+        log = self.root / "bg.log"
+        with open(log, "w") as f2:
+            p2 = subprocess.Popen([sys.executable, "-c", "import sys, time; print('line 1'); print('done'); sys.stdout.flush(); time.sleep(0.1)"],
+                                  stdout=f2)
+        code, out, err = main(["wait", "--pid", str(p2.pid), "--file", str(log), "--timeout", "5s"])
+        p2.wait()
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("done", out)
+        self.assertIn(f"wait: pid {p2.pid} exited", out)
+
+        log2 = self.root / "bg2.log"
+        with open(log2, "w") as f3:
+            p3 = subprocess.Popen([sys.executable, "-c", "import sys, time; print('READY'); sys.stdout.flush(); time.sleep(0.5)"],
+                                  stdout=f3)
+        try:
+            code, out, err = main(["wait", "--pid", str(p3.pid), "--file", str(log2), "--until", "READY", "--timeout", "5s"])
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("wait: matched", out)
+        finally:
+            p3.kill()
+            p3.wait()
 
     def test_preset_supplies_the_flags_and_the_command_line_wins(self):
         log = self.root / "u.log"

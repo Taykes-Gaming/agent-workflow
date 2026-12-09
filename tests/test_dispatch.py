@@ -284,6 +284,54 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no earlier run of web#40", err)
 
+    def test_steps_cap_and_prompt_guidance(self):
+        self.dispatch()
+        cfg = json.loads(self.runner.runs[0]["env"]["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(cfg["agents"]["wf-implementer"]["steps"], 250)
+        text = (self.keep / "implementer.md").read_text()
+        self.assertIn("milliseconds", text)
+        self.assertIn("3600000", text)
+        self.assertIn("wf wait --pid", text)
+
+        self.runner.calls.clear()
+        self.runner.runs.clear()
+        run(["dispatch", "web#40", "--engine", "opencode", "--resume", "--steps", "120"], self.gh,
+            opencode='steps = 300\n')
+        cfg2 = json.loads(self.runner.runs[0]["env"]["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(cfg2["agents"]["wf-implementer"]["steps"], 120)
+
+    def test_loop_detector_and_backgrounded_counter(self):
+        d = dispatch.LoopDetector(window=4, max_distinct=2)
+        def bash_ev(cmd, bg=False, out="ok"):
+            return {"type": "tool_use", "part": {"tool": "bash", "state": {
+                "input": {"command": cmd, **({"background": True} if bg else {})}, "output": out}}}
+        self.assertIsNone(d.feed(bash_ev("git status --porcelain")))
+        self.assertIsNone(d.feed(bash_ev("git status --short --branch")))
+        self.assertIsNone(d.feed(bash_ev("git status --porcelain")))
+        # Interrupted by edit resets window
+        self.assertIsNone(d.feed({"type": "tool_use", "part": {"tool": "edit", "state": {}}}))
+        self.assertIsNone(d.feed(bash_ev("git status --porcelain")))
+        self.assertIsNone(d.feed(bash_ev("git status --short --branch")))
+        self.assertIsNone(d.feed(bash_ev("git status --porcelain")))
+        reason = d.feed(bash_ev("git status --short --branch"))
+        self.assertIn("stuck polling", reason)
+
+        # Backgrounded count + ledger + output
+        self.runner.events = [
+            *EVENTS,
+            bash_ev("wf gate", bg=False, out="Command moved to the background"),
+            bash_ev("wf review 1", bg=True, out="done"),
+        ]
+        self.runner.loop_reason = "stuck polling git status (16 consecutive calls); resume with --resume --message"
+        self.runner.code = dispatch.LOOP_EXIT_CODE
+        code, out, _ = self.dispatch()
+        self.assertEqual(code, dispatch.LOOP_EXIT_CODE)
+        self.assertIn("2 command(s) backgrounded", out)
+        self.assertIn("stuck polling git status", out)
+        from wf import ledger
+        entry = ledger.read(self.runner.common, "claude/40-add-the-lap-table-per-lap-splits")[-1]
+        self.assertEqual(entry["backgrounded"], 2)
+
 
 class McpWarningTest(unittest.TestCase):
     def setUp(self):

@@ -23,7 +23,7 @@ LEVELS = ("low", "medium", "high", "xhigh", "max")  # wf review --level
 APIS = ("rest", "graphql")  # the top-level `api`
 ENGINES = ("claude", "opencode")  # wf review --engine
 TIER_OVERRIDE_KEYS = ("engine", "model", "level", "budget_usd", "opencode_model", "lane_model", "skip")
-OPENCODE_KEYS = ("model", "variant", "base", "contract")  # [opencode], for wf dispatch
+OPENCODE_KEYS = ("model", "variant", "base", "contract", "steps")  # [opencode], for wf dispatch
 GATE_KEYS = ("steps", "when", "base")  # [gate], for wf gate
 MAP_KEYS = ("budget", "scip", "index", "languages", "base", "env", "common")  # [map], for wf map / wf index
 WAIT_KEYS = ("until", "fail", "timeout", "run", "file", "context")  # a [wait.<name>] preset, for wf wait
@@ -197,12 +197,7 @@ def load(path=None):
         errors = review_prep().lane_config_errors(review)
         if errors:
             raise WfError("\n".join(f"{path}: {e}" for e in errors))
-    if not isinstance(raw.get("opencode", {}), dict):
-        raise WfError(f"{path}: [opencode] must be a table")
-    opencode = section("opencode", required=False)
-    unknown = set(opencode) - set(OPENCODE_KEYS)
-    if unknown:
-        raise WfError(f"{path}: unknown [opencode] keys: {', '.join(sorted(unknown))}")
+    opencode = _opencode(raw.get("opencode"), path) if "opencode" in raw else {}
     gate = _gate(raw.get("gate"), path) if "gate" in raw else None
     map_ = _map(raw.get("map"), path) if "map" in raw else None
     wait = _wait(raw.get("wait"), path) if "wait" in raw else None
@@ -224,6 +219,21 @@ def load(path=None):
         map=map_,
         wait=wait,
     )
+
+
+def _opencode(raw, path):
+    """[opencode] checked: model, variant, base, contract strings; steps a positive integer."""
+    if not isinstance(raw, dict):
+        raise WfError(f"{path}: [opencode] must be a table, not {type(raw).__name__}")
+    unknown = set(raw) - set(OPENCODE_KEYS)
+    if unknown:
+        raise WfError(f"{path}: unknown [opencode] keys: {', '.join(sorted(unknown))}")
+    for key in ("model", "variant", "base", "contract"):
+        if key in raw and not isinstance(raw[key], str):
+            raise WfError(f"{path}: [opencode].{key} must be a string, not {type(raw[key]).__name__}")
+    if "steps" in raw and not _number(raw["steps"], at_least=1, integer=True):
+        raise WfError(f"{path}: [opencode].steps must be a positive integer")
+    return dict(raw)
 
 
 def _review_tier(raw, path):

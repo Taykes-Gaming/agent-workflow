@@ -2,7 +2,8 @@
 
 How an architect session launches an implementer so it starts on the right
 model with the smallest context, and what that context costs. The numbers
-were measured on a Unity game project in October 2026. Yours will differ with your plugins, MCP servers and skills,
+were measured on one of the maintainers' projects (a Unity game, Skalawick,
+on 2026-10-08). Yours will differ with your plugins, MCP servers and skills,
 but the proportions should hold.
 
 ## Why not chips
@@ -31,7 +32,7 @@ the iOS plugins it did not use:
 | Launch | Starting context (one turn, "reply OK") |
 |---|---|
 | `general-purpose` subagent, full tool set | **54.9k** |
-| fresh desktop session (for comparison) | 47.9k |
+| fresh desktop session (for comparison, from `docs/reviews/comparison.md`) | 47.9k |
 | `implementer` project agent, six tools (below), Opus | **9.4k** |
 
 The six-tool agent starts at about a sixth of the full tool set and a fifth of a fresh desktop session; the agent's first `usage` line in its `subagents/` transcript is where to read it.
@@ -132,8 +133,10 @@ What it does, in order:
    `gh pr merge`, `git rebase` and force-pushes are denied. The prompt names
    the issue.
 4. Streams opencode's JSON events to `.git/wf-dispatch/<n>/run-<k>.jsonl`
-   as they arrive (`tail -f` it), stderr beside it, and writes the run's
-   cost and tokens to `run-<k>.json` and `state.json`.
+   as they arrive (`tail -f` it), stderr beside it, killing opencode early if
+   it enters a shell polling loop (16 consecutive shell calls drawn from at
+   most 2 distinct commands), and writes the run's cost, tokens, and any
+   backgrounded command count to `run-<k>.json` and `state.json`.
 5. Appends the run's spend to the issue branch's ledger, exits with
    opencode's status, and prints the run's cost and the `wf merged` flags,
    summed over every run of the issue.
@@ -153,6 +156,7 @@ model = "anthropic/claude-opus-5-5"   # default anthropic/claude-sonnet-5-5
 variant = "medium"                    # provider reasoning effort; --variant none drops it
 base = "dev"                          # default dev
 contract = ".claude/agents/implementer.md"
+steps = 250                           # maximum agentic steps per run (default 250)
 ```
 
 **Metrics.** The Model option is `opencode-<family>` (`opencode-opus`), so

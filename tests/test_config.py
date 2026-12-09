@@ -201,6 +201,17 @@ class ConfigTest(unittest.TestCase):
                 with self.assertRaisesRegex(WfError, pattern):
                     config.load(p)
 
+    def test_opencode_steps_config(self):
+        base = CONFIG.format(owner_type="user", deploy="", review="")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.toml"
+            p.write_text(base + "[opencode]\nsteps = 300\n")
+            self.assertEqual(config.load(p).opencode["steps"], 300)
+            for bad in ("steps = 0", 'steps = "250"', "steps = true"):
+                p.write_text(base + f"[opencode]\n{bad}\n")
+                with self.assertRaisesRegex(WfError, r"\[opencode\]\.steps must be a positive integer"):
+                    config.load(p)
+
 
 if __name__ == "__main__":
     unittest.main()

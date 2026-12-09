@@ -31,13 +31,16 @@ from ..cache import prune
 from ..gh import common_dir, run_git
 from ..opencode import export_session, opencode_result, opencode_version, require_opencode
 from . import DEFAULT_BASE, UsageError, WfError, board_model, frontmatter_stripped
-from . import checkpoint
+from . import checkpoint, wait
 from .review import house_rules, repo_from_origin, rules, usage_tokens
 
 ENGINES = ("opencode",)  # the Claude seat is the Agent tool's `implementer`, not a wf command
 DEFAULTS = {"model": "anthropic/claude-sonnet-5-5", "variant": None, "base": DEFAULT_BASE,
-            "contract": ".claude/agents/implementer.md"}
+            "contract": ".claude/agents/implementer.md", "steps": 250}
 AGENT = "wf-implementer"
+LOOP_WINDOW = 16
+LOOP_MAX_DISTINCT = 2
+LOOP_EXIT_CODE = 125
 # What an issue body or label names → the substring an opencode MCP server's name must contain.
 MCP_MENTIONS = ((re.compile(r"scenario\s+mcp", re.I), "scenario", "Scenario MCP"),
                 (re.compile(r"unity\s+mcp|mcp\s+for\s+unity", re.I), "unity", "Unity MCP"))
@@ -46,16 +49,41 @@ MCP_MENTIONS = ((re.compile(r"scenario\s+mcp", re.I), "scenario", "Scenario MCP"
 class Runner:
     """git and opencode, the two things dispatch drives outside GitHub's API."""
 
+    def __init__(self):
+        self.loop_reason = None
+
     def git(self, *args, cwd=None):
         return run_git(*args, cwd=cwd)
 
     def opencode(self, argv, cwd, env, log, errlog):
         """Runs opencode with stdout written to `log` as it arrives (a pipe would also cut it at 64 KB on
-        exit); returns the exit status."""
+        exit), tailing `log` to kill polling loops early; returns the exit status."""
+        self.loop_reason = None
         try:
             with open(log, "w") as out, open(errlog, "w") as err:
-                return subprocess.run(["opencode", *argv], stdout=out, stderr=err, stdin=subprocess.DEVNULL,
-                                      cwd=cwd, env={**os.environ, **env}).returncode
+                proc = subprocess.Popen(["opencode", *argv], stdout=out, stderr=err, stdin=subprocess.DEVNULL,
+                                        cwd=cwd, env={**os.environ, **env})
+                follower = wait.Follower(log)
+                detector = LoopDetector()
+                while proc.poll() is None:
+                    out.flush()
+                    for line in follower.lines():
+                        try:
+                            ev = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        reason = detector.feed(ev)
+                        if reason:
+                            self.loop_reason = reason
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait()
+                            return LOOP_EXIT_CODE
+                    time.sleep(0.5)
+                return proc.returncode
         except FileNotFoundError:
             raise WfError("opencode is not installed or not on PATH") from None
 
@@ -81,6 +109,7 @@ def add_parser(sub, parents):
     p.add_argument("--variant", help="provider reasoning effort, e.g. medium, high; none drops a configured one")
     p.add_argument("--resume", action="store_true", help="continue the issue's last run in its worktree and session")
     p.add_argument("--message", help="with --resume: what to tell it, e.g. the architect's ruling")
+    p.add_argument("--steps", type=int, help=f"maximum agentic steps before forcing a text-only response (default {DEFAULTS['steps']})")
 
 
 def settings(cfg, args):
@@ -92,6 +121,10 @@ def settings(cfg, args):
         s["model"] = args.model
     if args.variant:
         s["variant"] = args.variant
+    if args.steps is not None:
+        if args.steps < 1:
+            raise UsageError("--steps must be a positive integer")
+        s["steps"] = args.steps
     if "/" not in s["model"]:
         raise UsageError(f"opencode models are provider/model (see `opencode models`), not '{s['model']}'")
     return s
@@ -120,7 +153,12 @@ def instructions(contract, repo, shown, n, title, tree, branch, base, sha, code_
             f"`{branch}`, cut from `origin/{base}` at {sha[:12]}; do not create another. You are the OpenCode "
             f"seat: you have no subagents, and you never merge. When you stop, at PR-opened or at a "
             f"`needs-ruling` comment, end with the hand-back from docs/issue-workflow.md §6 as your final "
-            f"message, and make no tool call after it.\n")
+            f"message, and make no tool call after it.\n\n"
+            f"Shell tool timeouts are in milliseconds (not seconds): pass `timeout: 3600000` for long commands "
+            f"(`wf gate`, `wf review`, builds, `git push`, `gh pr create`). Never run shell commands in the "
+            f"background (they end when this standalone session exits). If a command is moved to the background "
+            f"anyway, never poll with `git status` or `sleep` loops: wait for it with `wf wait --pid <pid> "
+            f"--file <output-file>` (or `wf wait --file <output-file> --until <regex>`).\n")
     if code_map:
         text += ("\n## Map\n\nThe definitions most related to the issue, ranked (`wf map`); `path` then "
                  "`line signature`. Start from these instead of searching; `wf map <symbol or path>…` "
@@ -181,7 +219,7 @@ def mcp_warnings(issue, servers):
             if pattern.search(text) and not any(key in s.lower() for s in servers)]
 
 
-def opencode_config(instructions_path, tree):
+def opencode_config(instructions_path, tree, steps=DEFAULTS["steps"]):
     """The seat's agent, inline (OPENCODE_CONFIG_CONTENT). The default tools and prompt, with the contract's
     file and the house rules as instructions. Denied: subagents (the contract has none) and the moves the
     contract forbids."""
@@ -189,11 +227,57 @@ def opencode_config(instructions_path, tree):
             "instructions": [str(instructions_path), *house_rules(tree)],
             "agents": {AGENT: {"description": "Implements one issue end to end in its own worktree.",
                                "mode": "primary",
+                               "steps": steps,
                                "permissions": [*rules("subagent", ("*", "deny")),
                                                # last match wins: the forbidden moves after the allow
                                                *rules("shell", ("*", "allow"), ("gh pr merge*", "deny"),
                                                       ("git push *--force*", "deny"), ("git push * -f*", "deny"),
                                                       ("git rebase*", "deny"))]}}}
+
+
+class LoopDetector:
+    """Detects consecutive shell polling loops (e.g. repeated `git status` after a backgrounded command)."""
+
+    def __init__(self, window=LOOP_WINDOW, max_distinct=LOOP_MAX_DISTINCT):
+        self.window = window
+        self.max_distinct = max_distinct
+        self.recent = []
+
+    def feed(self, event):
+        if event.get("type") != "tool_use":
+            return None
+        part = event.get("part") or {}
+        tool = part.get("tool") or ""
+        if tool in ("bash", "shell"):
+            inp = (part.get("state") or {}).get("input") or {}
+            sig = ("bash", (inp.get("command") or "").strip())
+        else:
+            sig = (tool, None)
+        self.recent.append(sig)
+        if len(self.recent) > self.window:
+            self.recent = self.recent[-self.window:]
+        if len(self.recent) < self.window:
+            return None
+        if not all(s[0] == "bash" and s[1] for s in self.recent):
+            return None
+        cmds = {s[1] for s in self.recent}
+        if len(cmds) <= self.max_distinct:
+            shown = " / ".join(sorted(c[:60] for c in cmds))
+            return f"stuck polling {shown} ({self.window} consecutive calls); resume with --resume --message"
+        return None
+
+
+def backgrounded_count(events):
+    """Number of tool_use events that ran or were moved to the background."""
+    count = 0
+    for e in events:
+        if e.get("type") != "tool_use":
+            continue
+        state = (e.get("part") or {}).get("state") or {}
+        inp = state.get("input") or {}
+        if inp.get("background") is True or "Command moved to the background" in str(state.get("output") or ""):
+            count += 1
+    return count
 
 
 def ktokens(result):
@@ -297,7 +381,7 @@ def run(args, cfg, board):
             "--title", f"wf-dispatch {shown}"]
     if state.get("session"):
         argv += ["--session", state["session"]]
-    env = {"OPENCODE_CONFIG_CONTENT": json.dumps(opencode_config(inst, tree)),
+    env = {"OPENCODE_CONFIG_CONTENT": json.dumps(opencode_config(inst, tree, steps=s["steps"])),
            # the worktree's AGENTS.md or CLAUDE.md load (see house_rules); the user's Claude skills do not
            "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS": "1",
            **({"GH_HOST": host} if host and host != "github.com" else {})}
@@ -307,13 +391,16 @@ def run(args, cfg, board):
     start = time.monotonic()
     run_from = runner.git("rev-parse", "HEAD", cwd=str(tree))  # this run's edit set, not every run's
     code = runner.opencode(argv + [message], cwd=str(tree), env=env, log=log, errlog=errlog)
+    loop_reason = getattr(runner, "loop_reason", None)
     events = _events(log)
+    bg = backgrounded_count(events)
     result = opencode_result(events, s["model"], runner.export, time.monotonic() - start)
     session = state.get("session") or next((e["sessionID"] for e in events if e.get("sessionID")), None)
     k, cache_read = ktokens(result)
     this = {"log": str(log), "code": code, "model": s["model"], "cost_usd": round(result["total_cost_usd"], 2),
             "ktokens": k, "cache_read_ktokens": cache_read, "turns": result["num_turns"],
-            "errors": result["result"] if result["is_error"] else None}
+            "errors": loop_reason or (result["result"] if result["is_error"] else None),
+            **({"backgrounded": bg} if bg else {})}
     edited = reads.edited_files(runner.git, run_from, cwd=str(tree))
     tally = None
     if edited is not None:
@@ -327,12 +414,15 @@ def run(args, cfg, board):
     ledger.append(common, branch, {  # one line per run: a resumed session's runs are each their own spend
         "kind": "agent", "id": f"{session}-run-{len(runs)}" if session else str(log), "agent_type": "opencode",
         "transcript": str(log), "model": board_model("opencode-" + s["model"]), "tokens": raw,
-        "cache_read": raw_cache, "turns": result["num_turns"]})
+        "cache_read": raw_cache, "turns": result["num_turns"],
+        **({"backgrounded": bg} if bg else {})})
     (keep / f"run-{len(runs)}.json").write_text(json.dumps(result, indent=2) + "\n")
 
     err = f"; error: {this['errors'][:200]}" if this["errors"] else ""
+    bg_note = f"; {bg} command(s) backgrounded" if bg else ""
     yield (f"{shown}: opencode exited {code} after {this['turns']} turns, ${this['cost_usd']:.2f} "
-           f"({k}k, cache read {cache_read}k){err}", {"ref": shown, "session": session, **{**this, **(tally or {})}})
+           f"({k}k, cache read {cache_read}k){bg_note}{err}",
+           {"ref": shown, "session": session, **{**this, **(tally or {})}})
     if tally:
         yield f"{shown}: {reads.describe(tally)}", {"ref": shown, **tally}
     models = {board_model("opencode-" + r["model"]) for r in runs}

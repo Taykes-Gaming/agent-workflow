@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wf"
-version = "0.3.0"
+version = "0.4.0"
 description = "Shared workflow CLI: a GitHub Projects v2 board over REST"
 readme = "README.md"
 requires-python = ">=3.11"

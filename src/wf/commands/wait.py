@@ -25,6 +25,7 @@ import codecs
 import json
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -50,6 +51,7 @@ def add_parser(sub, parents):
     p.add_argument("--fail", help="regex that ends the wait with failure (default: the gate's failure words)")
     p.add_argument("--timeout", help=f"give up after this long, e.g. 90s, 20m, 1h30m (default {DEFAULT_TIMEOUT})")
     p.add_argument("--context", type=int, help="lines of log to show around the match (default 2)")
+    p.add_argument("--pid", type=int, help="process id to wait on (alone or with --file)")
     p.add_argument("--resume", action="store_true", help="re-attach to the last --run command this checkout started")
 
 
@@ -71,23 +73,28 @@ def settings(args):
             raise UsageError(f"no [wait.{args.preset}] in {cfg.path}; presets: {known}")
         s.update(cfg.wait[args.preset])
     for key, flag in (("file", "file"), ("run", "command"), ("until", "until"), ("fail", "fail"),
-                      ("timeout", "timeout"), ("context", "context")):
+                      ("timeout", "timeout"), ("context", "context"), ("pid", "pid")):
         if getattr(args, flag) is not None:
             s[key] = getattr(args, flag)
     if args.file is not None and args.command is not None:
         raise UsageError("--file and --run name two targets; pass one")
     if args.resume:
-        s.pop("file", None), s.pop("run", None)
+        s.pop("file", None), s.pop("run", None), s.pop("pid", None)
     elif args.command is not None:
-        s.pop("file", None)
-    elif args.file is not None:
+        s.pop("file", None), s.pop("pid", None)
+    elif args.pid is not None or args.file is not None:
         s.pop("run", None)
-    targets = [k for k in ("file", "run") if s.get(k)] + (["resume"] if args.resume else [])
-    if len(targets) != 1:
-        raise UsageError("wait needs exactly one of --file, --run or --resume (a preset may name run or file)")
-    if not s.get("until"):
-        raise UsageError("wait needs --until REGEX (or a preset with until)")
-    s["until"] = regex(s["until"], "until")
+    if s.get("pid") is not None and (isinstance(s["pid"], bool) or not isinstance(s["pid"], int) or s["pid"] < 1):
+        raise UsageError("--pid must be a positive integer")
+    proc_targets = [k for k in ("run", "pid") if s.get(k)] + (["resume"] if args.resume else [])
+    if len(proc_targets) > 1 or (s.get("file") and (s.get("run") or args.resume)):
+        raise UsageError("wait needs one target (--file, --run, --pid, --pid + --file, or --resume)")
+    if not s.get("file") and not proc_targets:
+        raise UsageError("wait needs at least one of --file, --run, --pid or --resume")
+    if not s.get("until") and not proc_targets:
+        raise UsageError("wait needs --until REGEX (or --pid / --run / --resume)")
+    s["until"] = regex(s["until"], "until") if s.get("until") else None
+    s["explicit_fail"] = bool(s.get("fail"))
     s["fail"] = regex(s.get("fail") or None, "fail")
     s["timeout"] = duration(s.get("timeout", DEFAULT_TIMEOUT))
     s["context"] = s.get("context", 2)
@@ -136,11 +143,24 @@ class Follower:
 
 def _alive(pid):
     try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return False
+    except ChildProcessError:
+        pass
+    try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    try:
+        proc = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+        stat = proc.stdout.strip()
+        if not stat or stat.startswith("Z"):
+            return False
+    except OSError:
+        pass
     return True
 
 
@@ -212,17 +232,33 @@ def run(args, cfg, board):
         record = last_run()
         if not Path(record["log"]).exists():
             raise WfError(f"the last run's log is gone ({record['log']})")
-        child, path = Child(record["pid"], own=False), record["log"]
-        yield (f"wait: re-attached to run {record['n']} (pid {record['pid']}, "
-               f"{'running' if _alive(record['pid']) else 'exited'}): {truncate(record['command'], 80)}",
+        child, path, pid = Child(record["pid"], own=False), record["log"], record["pid"]
+        yield (f"wait: re-attached to run {record['n']} (pid {pid}, "
+               f"{'running' if _alive(pid) else 'exited'}): {truncate(record['command'], 80)}",
                {"resume": True, **record})
     elif s.get("run"):
         record = start(s["run"])
-        child, path = Child(record["pid"], own=True), record["log"]
-        yield f"wait: started pid {record['pid']}: {truncate(s['run'], 80)}; log {path}", {"started": True, **record}
+        child, path, pid = Child(record["pid"], own=True), record["log"], record["pid"]
+        yield f"wait: started pid {pid}: {truncate(s['run'], 80)}; log {path}", {"started": True, **record}
+    elif s.get("pid"):
+        pid = s["pid"]
+        child, path = Child(pid, own=False), s.get("file")
     else:
-        path = s["file"]
+        pid, path = None, s["file"]
     start_at = time.monotonic()
+    if path is None:
+        while child.exited() is None:
+            if time.monotonic() - start_at >= s["timeout"]:
+                took = time.monotonic() - start_at
+                args.exit_code = TIMEOUT_EXIT
+                yield (f"wait: timeout after {seconds(took)}: pid {pid} still running",
+                       {"wait": "timeout", "pid": pid, "seconds": round(took, 1)})
+                return
+            time.sleep(POLL)
+        took = time.monotonic() - start_at
+        yield (f"wait: pid {pid} exited after {seconds(took)}",
+               {"wait": "ok", "pid": pid, "seconds": round(took, 1)})
+        return
     follower = Follower(path)
     recent = []  # the last `context` lines before the match
     outcome = None  # (status, line)
@@ -234,9 +270,9 @@ def run(args, cfg, board):
         if exited:
             lines += follower.flush()
         for line in lines:
-            if s["until"].search(line):
+            if s["until"] is not None and s["until"].search(line):
                 outcome = ("ok", line)
-            elif _fails(s, line):
+            elif (s["until"] is not None or s["explicit_fail"]) and _fails(s, line):
                 outcome = ("fail", line)
             if outcome:
                 shown = recent[-s["context"]:] + [line] if s["context"] else [line]
@@ -252,7 +288,7 @@ def run(args, cfg, board):
             break
         time.sleep(POLL)
     took = time.monotonic() - start_at
-    base = {"log": str(path), "seconds": round(took, 1), "pid": record["pid"] if record else None}
+    base = {"log": str(path), "seconds": round(took, 1), "pid": pid}
     if outcome:
         status, line = outcome
         for x in shown:
@@ -267,6 +303,17 @@ def run(args, cfg, board):
     text = Path(path).read_text(errors="replace") if Path(path).exists() else ""
     if done:
         code = child.exited()
+        if s["until"] is None:
+            for x in (recent[-s["context"]:] if s["context"] else []):
+                yield x, {"line": x, **base}
+            if child.own and code not in (0, "?"):
+                args.exit_code = 1
+                yield (f"wait: FAIL: command exited {code} after {seconds(took)}: "
+                       f"{first_failure(text)} (log {path})", {"wait": "exited", "code": code, **base})
+            else:
+                yield (f"wait: pid {pid} exited after {seconds(took)} (log {path})",
+                       {"wait": "ok", "code": code, **base})
+            return
         args.exit_code = 1
         yield (f"wait: FAIL: command exited {code} after {seconds(took)} without a match: "
                f"{first_failure(text)} (log {path})", {"wait": "exited", "code": code, **base})
@@ -274,7 +321,7 @@ def run(args, cfg, board):
     args.exit_code = TIMEOUT_EXIT
     last = [x for x in text.splitlines() if x.strip()]
     tail = truncate(last[-1], DETAIL) if last else ("no output yet" if Path(path).exists() else "file not created")
-    running = f"; pid {record['pid']} still running" if record and _alive(record["pid"]) else ""
+    running = f"; pid {pid} still running" if pid and _alive(pid) else ""
     yield (f"wait: timeout after {seconds(took)}: {tail}{running} (log {path})",
            {"wait": "timeout", "last": tail, **base})
 

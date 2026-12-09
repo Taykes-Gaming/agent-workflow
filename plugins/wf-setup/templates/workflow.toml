@@ -73,6 +73,7 @@ tiered = true               # review depth from the issue's size label (light/st
 # variant = "medium"         # provider reasoning effort, passed as provider/model#variant
 # base = "dev"               # the branch issues are cut from
 # contract = ".claude/agents/implementer.md"  # the implementer text, read from the new worktree
+# steps = 250                # maximum agentic steps per run (default 250)
 
 # [map]                     # `wf map`: a ranked map of the definitions around a seed (docs/map.md)
 # budget = 2000              # tokens per map
