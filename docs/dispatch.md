@@ -56,12 +56,15 @@ servers your own sessions load. A project agent definition lists only what an im
 name: implementer
 description: Implements one issue end to end in its own worktree per docs/issue-workflow.md.
 tools: Bash, Read, Edit, Write, Grep, Glob
+effort: medium
 ---
 ```
 
 (`plugins/wf-setup/templates/agents/implementer.md` is the full file; copy it to the project's
 `.claude/agents/` and adapt its project lines. Agent definitions load at
-session start.)
+session start; `effort: medium` prevents subagents from inheriting the architect's
+`high`/`xhigh` effort, and the architect can override it per issue via the
+`Agent` tool's `effort` parameter.)
 
 Smaller, and the owner's to change: user-level skills in `~/.claude/skills`
 are listed by name and description in every session in every repo (about 3k

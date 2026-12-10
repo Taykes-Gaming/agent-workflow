@@ -17,7 +17,7 @@ only when a step needs it.
 | Session start: drift and fix streams | architect | `wf board --check`; a non-zero drift line is fixed before anything is dispatched |
 | Owner gives feedback | architect | `gh issue create`, `wf move <ref> backlog`, reply with its number (`docs/sprint-workflow.md` §1b) |
 | Pick an issue whose Status is Ready | architect | `wf board` |
-| Dispatch it | architect | Agent tool with the `implementer` agent, or `wf dispatch <ref> --engine opencode` |
+| Dispatch it | architect | Agent tool with `implementer` (`model` and `effort` set per §1a), or `wf dispatch <ref> --engine opencode [--variant …]` |
 | Pick up: read the body and the files it cites | implementer | use pre-injected `## Map` if present, else `wf map <symbol or path>…`; read symbols with `wf show <path:symbol>…`; `wf move <ref> progress` |
 | Branch `claude/<n>-<slug>` from the base, in a worktree | implementer | `git fetch && git checkout -B <branch> origin/<base>` |
 | After each phase | implementer | `wf checkpoint "<phase> done; next <phase>"` (first read on resume) |
@@ -43,5 +43,5 @@ only when a step needs it.
   checkpoint comment, one lever, then pull it.
 - Scope is fixed. Anything the body did not ask for is a follow-up issue.
 - Never rebase or force-push a pushed branch; merge the base in.
-- The architect launches helper subagents on the mid-tier model (the strongest only for a §1a critical-path ruling) and verifies nothing beyond the gate (§3).
+- The architect launches helper subagents on the mid-tier model at `effort: low`/`medium` (the strongest model at `high` only for a §1a critical-path ruling) and verifies nothing beyond the gate (§3).
 - **XS fast-path:** trivial `XS` chores may omit empty Slice sections (*Numbers*, *Constraints*, *Docs owed*, *Spend*), and the architect may skip re-running `wf gate` when the PR's pasted summary lines (or CI) are already green.

@@ -56,15 +56,19 @@ the seat that owns it, before the seat below needs it.**
    Depends on* (empty *Numbers*, *Constraints*, *Docs owed*, and *Spend*
    sections may be omitted).
 
-## 1a. Choosing the model for an issue
+## 1a. Choosing the model and effort for an issue
 
 - The mid-tier model (e.g. Sonnet) for `XS`/`S`/`M` issues whose body can be
-  followed mechanically.
-- The strongest model (e.g. Opus) for `L`, and for anything architecturally
-  novel: a new invariant, a schema change, a first use of a mechanism.
-- **Critical paths**, which go to the strongest model regardless of Size:
+  followed mechanically: `effort: low` for `XS`, `effort: medium` for `S`/`M`.
+- The strongest model (e.g. Opus) at `effort: high` for `L`, and for anything
+  architecturally novel: a new invariant, a schema change, a first use of a
+  mechanism.
+- **Critical paths**, which go to the strongest model at `effort: high`
+  regardless of Size:
   {{CRITICAL_PATHS}}
 - **`XL` is over budget:** split it into two issues before dispatch.
+- For `wf dispatch --engine opencode`, `--variant` (`low`/`medium`/`high`) sets
+  the equivalent reasoning effort.
 
 `wf report` shows findings, fix rounds and tokens per model over past
 sprints; let it move these lines.
@@ -86,7 +90,8 @@ planning pass (§1), like any other issue. Two exceptions:
 ## 2. Dispatching
 
 Dispatch an issue only when its Status is Ready. Launch the implementer as a
-subagent with the `implementer` agent definition, its model set at launch and
+subagent with the `implementer` agent definition, its `model` and `effort` set
+at launch (or `--variant` for `wf dispatch --engine opencode`) and
 `isolation: worktree` (`docs/dispatch.md` in agent-workflow explains why).
 The dispatch prompt names the issue, the model and `docs/issue-workflow.md`,
 and nothing else: the body carries the rest. **Keep the agent id the launch
@@ -118,10 +123,10 @@ Every turn re-reads the whole session as a cache read, so the architect's
 session length is the sprint's largest cost line, not its output.
 
 - **Helper subagents** (research, reading code, checking a hand-back): launch
-  them with the model set at launch, the mid-tier model (e.g. Sonnet) by
-  default. The strongest model only when the helper's answer is itself a ruling
-  on a §1a critical path. Never leave the model unset: an unset model is the
-  architect's own.
+  them with `model` and `effort` set at launch, the mid-tier model (e.g.
+  Sonnet) at `effort: low` (or `medium`) by default. The strongest model only
+  when the helper's answer is itself a ruling on a §1a critical path. Never
+  leave `model` or `effort` unset: an unset value inherits the architect's own.
 - **Rollover:** after the 4th merge in one architect session, at the first
   point where no implementer is in flight (every dispatched agent has handed
   back and its PR is merged or sent back and returned), the architect writes the
