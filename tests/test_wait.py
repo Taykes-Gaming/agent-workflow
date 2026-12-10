@@ -74,14 +74,21 @@ class WaitTest(unittest.TestCase):
         log.write_bytes(b"rotated\nREADY\n")  # shorter than what was read: start over
         self.assertEqual(f.lines(), ["rotated", "READY"])
 
-    def test_default_fail_words_end_the_wait_with_exit_1(self):
+    def test_fail_is_opt_in_so_benign_error_lines_do_not_abort(self):
         log = self.root / "f.log"
-        log.write_text("compiling\n0 errors so far\nerror CS1002: ; expected\n")
+        log.write_text("compiling\nerror: harmless\ntest_fail_case ok\nExiting batchmode\n")
         code, out, err = main(["wait", "--file", str(log), "--until", "Exiting batchmode"])
-        self.assertEqual((code, err), (1, ""))
-        self.assertIn("wait: FAIL", out)
-        self.assertIn("error CS1002", out)
-        self.assertNotIn("0 errors so far\nwait", out)  # the "0 errors" line is not a failure
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Exiting batchmode", out)
+        self.assertIn("wait: matched", out)
+
+    def test_no_fail_and_empty_fail_clear_preset_fail(self):
+        log = self.root / "u.log"
+        log.write_text("error CS1002: ; expected\nExiting batchmode successfully\n")
+        cfg = f'[wait.unity]\nuntil = "Exiting batchmode successfully"\nfail = "error CS\\\\d+"\nfile = "{log}"\n'
+        self.assertEqual(run(["wait", "unity"], FakeGh(), gate=cfg)[0], 1)
+        self.assertEqual(run(["wait", "unity", "--no-fail"], FakeGh(), gate=cfg)[0], 0)
+        self.assertEqual(run(["wait", "unity", "--fail", ""], FakeGh(), gate=cfg)[0], 0)
 
     def test_explicit_fail_regex_replaces_the_default(self):
         log = self.root / "f.log"

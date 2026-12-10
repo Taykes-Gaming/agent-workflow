@@ -8,10 +8,10 @@ The target is a file to follow (`--file`, created later is fine) or a command
 to start (`--run`), whose stdout and stderr go to `<git-dir>/wf-wait/<n>.log`
 as they arrive, with the pid beside it. The first `--until` match ends the
 wait with exit 0: the matching line, `--context` lines around it, and the
-log's path; a started command keeps running. A `--fail` match (by default
-the gate's failure words) exits 1 the same way, the command dying before a
-match exits 1 with its exit status and first failure line, and `--timeout`
-(default 20m) exits 124 with the log's last line.
+log's path; a started command keeps running. A `--fail` match (opt-in: off by
+default; `--no-fail` or `--fail ""` clears a preset's `fail`) exits 1 the same
+way, the command dying before a match exits 1 with its exit status and first
+failure line, and `--timeout` (default 20m) exits 124 with the log's last line.
 
 `wf wait --resume` re-attaches to the last command this checkout started,
 after a network drop or a new session: the log is searched from its start,
@@ -32,7 +32,7 @@ from pathlib import Path
 from .. import config
 from ..gh import WfError, run_git
 from . import UsageError, regex, seconds, truncate
-from .gate import FAILURE, NONE, first_failure
+from .gate import first_failure
 
 NEEDS_CONFIG = False
 POLL = 0.5  # seconds between reads of the log
@@ -48,7 +48,8 @@ def add_parser(sub, parents):
     p.add_argument("--file", help="the log to follow (it may not exist yet)")
     p.add_argument("--run", dest="command", help="a command to start, its output logged under <git-dir>/wf-wait/")
     p.add_argument("--until", help="regex that ends the wait with success")
-    p.add_argument("--fail", help="regex that ends the wait with failure (default: the gate's failure words)")
+    p.add_argument("--fail", help="regex that ends the wait with failure (opt-in; off by default)")
+    p.add_argument("--no-fail", action="store_true", help="ignore any preset's fail regex")
     p.add_argument("--timeout", help=f"give up after this long, e.g. 90s, 20m, 1h30m (default {DEFAULT_TIMEOUT})")
     p.add_argument("--context", type=int, help="lines of log to show around the match (default 2)")
     p.add_argument("--pid", type=int, help="process id to wait on (alone or with --file)")
@@ -94,17 +95,14 @@ def settings(args):
     if not s.get("until") and not proc_targets:
         raise UsageError("wait needs --until REGEX (or --pid / --run / --resume)")
     s["until"] = regex(s["until"], "until") if s.get("until") else None
-    s["explicit_fail"] = bool(s.get("fail"))
-    s["fail"] = regex(s.get("fail") or None, "fail")
+    s["fail"] = None if (args.no_fail or s.get("fail") == "") else regex(s.get("fail") or None, "fail")
     s["timeout"] = duration(s.get("timeout", DEFAULT_TIMEOUT))
     s["context"] = s.get("context", 2)
     return s
 
 
 def _fails(s, line):
-    if s["fail"] is not None:
-        return s["fail"].search(line)
-    return FAILURE.search(line) and not NONE.search(line)
+    return s["fail"] is not None and s["fail"].search(line)
 
 
 class Follower:
@@ -272,7 +270,7 @@ def run(args, cfg, board):
         for line in lines:
             if s["until"] is not None and s["until"].search(line):
                 outcome = ("ok", line)
-            elif (s["until"] is not None or s["explicit_fail"]) and _fails(s, line):
+            elif _fails(s, line):
                 outcome = ("fail", line)
             if outcome:
                 shown = recent[-s["context"]:] + [line] if s["context"] else [line]
