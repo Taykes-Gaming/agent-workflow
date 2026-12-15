@@ -849,6 +849,7 @@ class TierTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out, "#12: skipped (doc-only PR)\n")
         self.assertFalse([c for c in self.runner.calls if c[0] in ("claude", "opencode")])
+        self.assertFalse([c for c in self.runner.calls if c[0] == "git" and c[1] == "worktree"])
 
         # Non-doc file is reviewed normally
         self.runner.calls.clear()

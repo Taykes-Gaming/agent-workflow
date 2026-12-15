@@ -404,3 +404,71 @@ class ReplacesTest(unittest.TestCase):
             "zero_deletions": False,
             "checked_at_head": False,
         })
+
+    def test_needs_history_probe_and_local_git(self):
+        self.assertFalse(prep.needs_history_probe({}, "light"))
+        self.assertTrue(prep.needs_history_probe({}, "standard"))
+        self.assertFalse(prep.needs_history_probe({}, "deep"))
+        self.assertFalse(prep.needs_history_probe({}, "fix"))
+        self.assertTrue(prep.needs_history_probe({"tiers": {"light": ["correctness", "history?"]}}, "light"))
+
+        # Local base commit uses a single git log -1 and 0 REST calls
+        def git_local(cmd, **kw):
+            if cmd[1] == "cat-file":
+                return mock.Mock(returncode=0, stdout="commit\n", stderr="")
+            if cmd[1] == "log":
+                return mock.Mock(returncode=0, stdout="abc1234\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(prep.subprocess, "run", side_effect=git_local), \
+                mock.patch.object(prep, "_gh", side_effect=AssertionError("REST should not be called")):
+            self.assertEqual(prep._probe_history("o/r", "base000", [{"filename": "a.py", "status": "modified"}]),
+                             ["a.py"])
+
+        # Non-local base falls back to REST and stops on first hit
+        gh_calls = []
+
+        def gh_first_hit(path, **kw):
+            gh_calls.append(path)
+            return [{"sha": "1"}]
+
+        with mock.patch.object(prep.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="")), \
+                mock.patch.object(prep, "_gh", side_effect=gh_first_hit):
+            res = prep._probe_history("o/r", "base000", [
+                {"filename": "a.py", "status": "modified"},
+                {"filename": "b.py", "status": "modified"},
+            ])
+        self.assertEqual(res, ["a.py"])
+        self.assertEqual(len(gh_calls), 1)
+
+    def test_skips_history_probe_and_scopes_since_map(self):
+        pr = {"title": "t", "state": "open", "body": "", "head": {"sha": "abc1234"},
+              "base": {"sha": "base000"}, "additions": 10, "deletions": 2}
+        for argv in (["--tier", "light"], ["--tier", "deep"], ["--since", "old5678"]):
+            gh_paths = []
+
+            def gh(path, accept=None, paginate=False, optional=False):
+                gh_paths.append(path)
+                if path.endswith("/pulls/12") and not accept:
+                    return pr
+                if path.endswith("/pulls/12/files?per_page=100"):
+                    return [{"filename": "src/pr_only.py", "status": "modified"}]
+                return "" if accept else []
+
+            def git(cmd, **kw):
+                if cmd[1] == "rev-parse":
+                    return mock.Mock(returncode=0, stdout="abc1234\n", stderr="")
+                if cmd[1] == "diff" and "--name-only" in cmd:
+                    return mock.Mock(returncode=0, stdout="src/fix_only.py\n", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            d = Path(tempfile.mkdtemp())
+            with mock.patch.object(prep, "_gh", side_effect=gh), \
+                    mock.patch.object(prep.subprocess, "run", side_effect=git), \
+                    mock.patch.object(prep, "_map", return_value=(None, "skip")) as map_mock, \
+                    mock.patch.object(prep.shutil, "which", return_value=None), \
+                    mock.patch("builtins.print"):
+                prep.main(["12", "--repo", "o/r", "--dir", str(d), *argv])
+            self.assertFalse([p for p in gh_paths if "/commits?" in p], argv)
+            if "--since" in argv:
+                self.assertEqual(map_mock.call_args.args[1], ["src/fix_only.py"])

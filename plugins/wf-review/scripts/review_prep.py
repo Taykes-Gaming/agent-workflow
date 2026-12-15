@@ -449,6 +449,38 @@ def resolve_tier(tier, since, review, size_prefix, labels, lines):
     return "standard"
 
 
+def needs_history_probe(review, tier):
+    """True when `tier` has any `?`-gated lane whose `when` is `history`."""
+    lanes = review.get("lanes") or {}
+    tiers = review.get("tiers") or {}
+    for entry in tiers.get(tier, DEFAULT_TIERS[tier]):
+        if not entry.endswith("?"):
+            continue
+        name = _lane_name(entry)
+        when = (lanes.get(name) or {}).get("when") or (BUILTIN_LANES.get(name) or {}).get("when") or "always"
+        if when == "history":
+            return True
+    return False
+
+
+def _probe_history(repo, base, files):
+    """Whether any touched non-added file has commit history at `base`; uses local git when `base` is present."""
+    candidates = [f for f in files if f["status"] != "added"][:HISTORY_FILES]
+    if not candidates:
+        return []
+    cat = subprocess.run(["git", "cat-file", "-t", base], capture_output=True, text=True)
+    if cat.returncode == 0 and cat.stdout.strip() == "commit":
+        log = subprocess.run(
+            ["git", "log", "-1", "--format=%H", base, "--", *(history_path(f) for f in candidates)],
+            capture_output=True, text=True,
+        )
+        return [candidates[0]["filename"]] if (log.returncode == 0 and log.stdout.strip()) else []
+    for f in candidates:
+        if _gh(f"/repos/{repo}/commits?path={quote(history_path(f))}&sha={base}&per_page=1"):
+            return [f["filename"]]
+    return []
+
+
 def resolve_lanes(review, tier, gates):
     """The lanes a tier runs, in its list's order: a `name?` entry only when `gates[<the lane's when>]` holds; each
     lane its built-in keys overridden by [review.lanes.<name>]; models unset are None. When `gates.get('replaces')`
@@ -538,22 +570,24 @@ def main(argv):
 
     tree_paths, tree_truncated = _claude_md_tree(repo, pr["head"]["sha"])
     base = pr["base"]["sha"]
-    with_history = []
-    for f in [f for f in files if f["status"] != "added"][:HISTORY_FILES]:
-        if _gh(f"/repos/{repo}/commits?path={quote(history_path(f))}&sha={base}&per_page=1"):
-            with_history.append(f["filename"])
-
-    map_path, map_skipped = _map(out, changed, pr["head"]["sha"])
-    claude_md = claude_md_paths(tree_paths, changed)
     issue_body = issue.get("body") if issue else ""
-    replaces_items = parse_replaces(issue_body)
-    replaces_check = check_replaces(replaces_items, pr["head"]["sha"], pr.get("deletions") or 0)
-    history = not since and history_lane(with_history, issue_body)
     labels_cfg = config.get("labels")
     size_prefix = labels_cfg.get("size_prefix", "effort:") if isinstance(labels_cfg, dict) else "effort:"
     tier = resolve_tier(a.tier, a.since, review, size_prefix,
                         [x.get("name", "") for x in (issue or {}).get("labels") or []],
                         (pr.get("additions") or 0) + (pr.get("deletions") or 0))
+    with_history = (
+        _probe_history(repo, base, files)
+        if not since and needs_history_probe(review, tier) and not history_lane([], issue_body)
+        else []
+    )
+
+    scope_files = since["files"] if since else changed
+    map_path, map_skipped = _map(out, scope_files, pr["head"]["sha"])
+    claude_md = claude_md_paths(tree_paths, changed)
+    replaces_items = parse_replaces(issue_body)
+    replaces_check = check_replaces(replaces_items, pr["head"]["sha"], pr.get("deletions") or 0)
+    history = not since and history_lane(with_history, issue_body)
     prep.update({
         "base": base,
         "head": pr["head"]["sha"],
@@ -572,7 +606,7 @@ def main(argv):
         "tools": {"ast_grep": bool(shutil.which("ast-grep"))},
         "map": map_path,
         "map_skipped": map_skipped,
-        "lint": _lint([f for f in changed if f.endswith(".py") and os.path.exists(f)], pr["head"]["sha"]),
+        "lint": _lint([f for f in scope_files if f.endswith(".py") and os.path.exists(f)], pr["head"]["sha"]),
         "tier": tier,
         "lanes": resolve_lanes(review, tier, {"always": True, "issue_or_claude_md": bool(issue or claude_md),
                                               "history": history, "replaces": replaces_flagged(replaces_check)}),

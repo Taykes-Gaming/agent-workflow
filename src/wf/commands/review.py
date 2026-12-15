@@ -588,6 +588,7 @@ def run(args, cfg, board):
 
     scratch = runner.tempdir()
     tree = str(Path(scratch) / f"pr-{n}")
+    worktree_added = False
     try:
         # A per-PR ref, not FETCH_HEAD: that file is shared by every process using the
         # checkout, so concurrent reviews of different PRs would read each other's head.
@@ -597,9 +598,19 @@ def run(args, cfg, board):
         if since and head.startswith(since):
             yield f"#{n}: no commits since {since[:7]}; nothing to review", {"pr": n, "since": since, "head": head}
             return
-        runner.git("worktree", "add", "-q", "--detach", tree, head)
         changed = None
-        if s.get("skip_doc_only") and not args.tier and not since and not args.force:
+        check_doc_only = s.get("skip_doc_only") and not args.tier and not since and not args.force
+        if check_doc_only:
+            try:
+                changed = runner.git("diff", "--name-only", f"{pr['base']['sha']}...{head}").splitlines()
+            except WfError:
+                changed = None
+            if changed and all(_is_doc_path(f) for f in changed):
+                yield f"#{n}: skipped (doc-only PR)", {"pr": n, "skipped": "doc_only", "head": head}
+                return
+        runner.git("worktree", "add", "-q", "--detach", tree, head)
+        worktree_added = True
+        if check_doc_only and changed is None:
             changed = runner.git("diff", "--name-only", f"{pr['base']['sha']}...{head}", cwd=tree).splitlines()
             if changed and all(_is_doc_path(f) for f in changed):
                 yield f"#{n}: skipped (doc-only PR)", {"pr": n, "skipped": "doc_only", "head": head}
@@ -689,8 +700,9 @@ def run(args, cfg, board):
             if out.is_file():
                 yield out.read_text().rstrip(), {"pr": n, "variant": "lean", "text": out.read_text()}
     finally:
-        try:
-            runner.git("worktree", "remove", "--force", tree)
-        except WfError:
-            pass
+        if worktree_added:
+            try:
+                runner.git("worktree", "remove", "--force", tree)
+            except WfError:
+                pass
         runner.rmtree(scratch)
