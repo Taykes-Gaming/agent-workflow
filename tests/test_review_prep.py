@@ -320,3 +320,75 @@ class LanesTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             self.run_prep(config='[review.tiers]\ndeep = ["correctness", "secrity"]\n')
         self.assertIn("unknown_lane: [review.tiers].deep: no lane named 'secrity'", str(cm.exception))
+
+    def test_light_tier_runs_spec_when_issue_has_replaces(self):
+        issue_replaces = {"title": "T", "body": "## Replaces\n- `src/old.py` — `old_fn`\n", "labels": []}
+        data = self.run_prep("--tier", "light", issue=issue_replaces)
+        self.assertEqual([x["name"] for x in data["lanes"]], ["correctness", "spec", "reuse"])
+        self.assertIsNotNone(data["replaces_check"])
+        self.assertEqual(data["replaces_check"]["items"], ["`src/old.py` — `old_fn`"])
+
+        issue_none = {"title": "T", "body": "## Replaces\n\nNone\n", "labels": []}
+        data_none = self.run_prep("--tier", "light", issue=issue_none)
+        self.assertEqual([x["name"] for x in data_none["lanes"]], ["correctness", "reuse"])
+        self.assertIsNone(data_none["replaces_check"])
+
+        data_no_issue = self.run_prep("--tier", "light")
+        self.assertEqual([x["name"] for x in data_no_issue["lanes"]], ["correctness", "reuse"])
+
+        # Explicit [review.tiers].light override is respected
+        data_override = self.run_prep("--tier", "light", issue=issue_replaces,
+                                      config='[review.tiers]\nlight = ["correctness", "reuse"]\n')
+        self.assertEqual([x["name"] for x in data_override["lanes"]], ["correctness", "reuse"])
+
+
+class ReplacesTest(unittest.TestCase):
+    def test_parse_replaces(self):
+        self.assertEqual(prep.parse_replaces(None), [])
+        self.assertEqual(prep.parse_replaces("## Why\nAdd feature.\n"), [])
+        self.assertEqual(prep.parse_replaces("## Replaces\n<!-- comment -->\n\n"), [])
+        self.assertEqual(prep.parse_replaces("## Replaces\nNone\n"), [])
+        self.assertEqual(prep.parse_replaces("## Replaces\n- None.\n"), [])
+        self.assertEqual(prep.parse_replaces('## Replaces\n"None"\n## Tests\n- t1\n'), [])
+        body = "## Replaces\n<!-- note -->\n- `src/old.py` — `old_fn`\n* Legacy config key `old_key`\n## Tests\n- `test_new`\n"
+        self.assertEqual(prep.parse_replaces(body), ["`src/old.py` — `old_fn`", "Legacy config key `old_key`"])
+
+    def test_history_lane_replaces_section(self):
+        self.assertFalse(prep.history_lane([], "## Replaces\n<!-- comment -->\n\nNone\n"))
+        self.assertTrue(prep.history_lane([], "## Replaces\n- `src/old.py` — `old_fn`\n"))
+
+    def test_check_replaces(self):
+        self.assertIsNone(prep.check_replaces([], "abc1234", 0))
+
+        def git_at_head(cmd, **kw):
+            if cmd[1] == "rev-parse":
+                return mock.Mock(returncode=0, stdout="abc1234\n", stderr="")
+            if cmd[1] == "ls-files":
+                return mock.Mock(returncode=0, stdout="src/old.py\nsrc/new.py\n", stderr="")
+            if cmd[1] == "grep":
+                sym = cmd[-1]
+                if sym == "old_fn":
+                    return mock.Mock(returncode=0, stdout="src/caller.py:12:old_fn()\n", stderr="")
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(prep.subprocess, "run", side_effect=git_at_head):
+            res = prep.check_replaces(["`src/old.py` — `old_fn`"], "abc1234", 0)
+        self.assertEqual(res, {
+            "items": ["`src/old.py` — `old_fn`"],
+            "still_present_files": ["src/old.py"],
+            "remaining_symbol_hits": {"old_fn": ["src/caller.py:12"]},
+            "zero_deletions": True,
+            "checked_at_head": True,
+        })
+
+        with mock.patch.object(prep.subprocess, "run",
+                               return_value=mock.Mock(returncode=0, stdout="deadbeef\n", stderr="")):
+            off = prep.check_replaces(["`src/old.py` — `old_fn`"], "abc1234", 5)
+        self.assertEqual(off, {
+            "items": ["`src/old.py` — `old_fn`"],
+            "still_present_files": [],
+            "remaining_symbol_hits": {},
+            "zero_deletions": False,
+            "checked_at_head": False,
+        })

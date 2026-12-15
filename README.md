@@ -399,7 +399,7 @@ when there is none (up to 150 light, up to 800 standard, more deep):
 
 | Tier | Sizes | Claude engine | default lanes |
 |---|---|---|---|
-| light | XS, S | `/code-review` at `medium` | correctness, reuse |
+| light | XS, S | `/code-review` at `medium` | correctness, reuse (plus spec when `## Replaces` is non-empty) |
 | standard | M | at the configured level (`high`) | correctness, spec when there is an issue or CLAUDE.md, reuse, history when there is history |
 | deep | L, XL | at `xhigh` | correctness, spec when there is an issue or CLAUDE.md, reuse, history |
 
@@ -434,7 +434,9 @@ fix = ["correctness"]
 ```
 
 - The built-in lanes are `correctness` and `reuse` (`when = "always"`), `spec`
-  (`issue_or_claude_md`: the PR links an issue or a CLAUDE.md applies) and
+  (`issue_or_claude_md`: the PR links an issue or a CLAUDE.md applies; also
+  runs on `light` when the linked issue has a non-empty `## Replaces` section,
+  checking removals via `replaces_check`) and
   `history` (`history`: the touched files have history, or the issue says the
   change replaces code). A `[review.lanes.<built-in>]` table overrides only
   the keys it sets; a new lane needs a `brief`.

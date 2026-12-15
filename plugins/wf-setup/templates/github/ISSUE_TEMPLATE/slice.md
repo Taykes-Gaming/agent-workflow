@@ -10,7 +10,7 @@ An issue is dispatch-ready when an implementer could follow it without choosing
 how to read any sentence. Fields stay in this order. If a field cannot be
 written, the issue is not ready: the missing piece is a question for the owner
 (product) or the architect (architecture), asked before dispatch, never left
-for the implementer. Trivial XS chores may omit empty Numbers, Constraints,
+for the implementer. Trivial XS chores may omit empty Replaces, Numbers, Constraints,
 Docs owed, and Spend sections. See docs/sprint-workflow.md §1.
 -->
 
@@ -25,11 +25,15 @@ Docs owed, and Spend sections. See docs/sprint-workflow.md §1.
 <!-- Every file and symbol to touch, by name, against a named commit of the base branch. -->
 - `path/to/file` — `Symbol`
 
+## Replaces
+<!-- Every existing file, symbol, output, config key, doc section or rule that this change supersedes and must remove or update in-place. "None" is a valid answer. -->
+- `path/to/old_file` — `OldSymbol` (delete / replace in-place / migrate callers)
+
 ## Numbers
 <!-- Every constant, default, threshold and limit used, assigned here. "None" is a valid answer. -->
 
 ## Tests
-<!-- Each test by name: what it proves, and how you know it would fail without the change. -->
+<!-- Each test by name: what it proves, and how you know it would fail without the change. When Replaces is non-empty, include a test proving the old behaviour/path is gone and note old tests to delete or update. -->
 -
 
 ## Constraints

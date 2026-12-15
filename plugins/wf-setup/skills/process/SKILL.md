@@ -44,4 +44,4 @@ only when a step needs it.
 - Scope is fixed. Anything the body did not ask for is a follow-up issue.
 - Never rebase or force-push a pushed branch; merge the base in.
 - The architect launches helper subagents on the mid-tier model at `effort: low`/`medium` (the strongest model at `high` only for a §1a critical-path ruling) and verifies nothing beyond the gate (§3).
-- **XS fast-path:** trivial `XS` chores may omit empty Slice sections (*Numbers*, *Constraints*, *Docs owed*, *Spend*), and the architect may skip re-running `wf gate` when the PR's pasted summary lines (or CI) are already green.
+- **XS fast-path:** trivial `XS` chores may omit empty Slice sections (*Replaces*, *Numbers*, *Constraints*, *Docs owed*, *Spend*), and the architect may skip re-running `wf gate` when the PR's pasted summary lines (or CI) are already green.

@@ -35,8 +35,12 @@ the seat that owns it, before the seat below needs it.**
    sprint-record issue.
 2. **Issues are written against a named commit** of `{{BASE_BRANCH}}`, in
    dependency order, from the Slice issue template: Why, Design (decided),
-   Symbols, Numbers, Tests, Constraints, Docs owed, Size · Model · Depends
-   on. Every number has a default; every test a name.
+   Symbols, Replaces, Numbers, Tests, Constraints, Docs owed, Size · Model · Depends
+   on. Every number has a default; every test a name. Whenever a slice changes
+   an existing capability, populate *Replaces* with the old path, symbol,
+   output, config key, or rule to remove (or state in *Design* why it is kept
+   alongside); when *Replaces* is non-empty, include negative/removal tests
+   in *Tests*.
 3. **Labels and board.** Give each issue the sprint's milestone
    (`wf move … ready` refuses an issue without one) and label it
    `sprint-<N>` (the label `wf report` groups by). Size each issue (`wf size {{ALIAS}}#<n> M`, which
@@ -53,7 +57,7 @@ the seat that owns it, before the seat below needs it.**
    **XS fast-path:** for trivial `XS` chores (doc typos, config tweaks,
    single-file fixes with no interface or schema change), the Slice body
    only needs *Why*, *Design*, *Symbols*, *Tests*, and *Size · Model ·
-   Depends on* (empty *Numbers*, *Constraints*, *Docs owed*, and *Spend*
+   Depends on* (empty *Replaces*, *Numbers*, *Constraints*, *Docs owed*, and *Spend*
    sections may be omitted).
 
 ## 1a. Choosing the model and effort for an issue
@@ -148,22 +152,24 @@ session length is the sprint's largest cost line, not its output.
 Check the PR template's sections **in order**, refusing on the first miss:
 
 1. `Closes #<n>` and *What changed* listing every difference from the body.
-2. *Gate*: {{GATE}} (or the `wf gate` summary lines), pasted, all green or
+2. *Replaced*: every item from the issue's *Replaces* accounted for—deleted,
+   updated in-place, callers migrated—or "None".
+3. *Gate*: {{GATE}} (or the `wf gate` summary lines), pasted, all green or
    explained. Re-run `wf gate` yourself rather than re-reading the output,
    except on `XS` PRs where the pasted `wf gate` summary lines (or CI) are
    already green.
-3. *Review*: `wf review <pr>` was run on the open PR (a fresh-session review,
+4. *Review*: `wf review <pr>` was run on the open PR (a fresh-session review,
    posted on the PR) and its comment linked; every finding is fixed in its
    own commit or declined in writing. A review by the implementer's own
    session does not count. A configured `wf review` skip (`skip_doc_only` or
    `[review.tier.<name>].skip`) satisfies this check.
-4. *Docs amended* per the body's Docs owed.
+5. *Docs amended* per the body's Docs owed.
 
 A miss goes back to the same implementer agent by message; each send-back is
 one **fix round**.
 
-The four checks above are the whole gate. The architect runs no verification
-of its own beyond them (the `wf gate` re-run in check 2 is part of them): no extra test
+The five checks above are the whole gate. The architect runs no verification
+of its own beyond them (the `wf gate` re-run in check 3 is part of them): no extra test
 runs, comparisons or oracles. A check a
 critical path needs is written into the issue's **Tests** at grooming, for the
 implementer to run and paste in the PR; a check found missing at the gate is a

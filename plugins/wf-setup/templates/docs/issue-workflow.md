@@ -36,6 +36,9 @@ resolve it by picking an answer.
    `start-end` ranges) to inspect only the symbols you need; read a whole
    file only when it is short or the body says to edit most of it. A drifted
    reference is not a blocker; note the new location in the pickup comment.
+   When the issue has a non-empty `## Replaces` section, inspect every listed
+   file, symbol, or rule (`wf show` or `Read`) and locate all callers or
+   references (`wf map` or `Grep`) before writing new code.
 3. Read the cited doc **sections** only, never a whole document. `CLAUDE.md`
    is read once, if the repository has one.
 4. Post the **pickup comment** (§6) and move Status to **In progress**
@@ -63,6 +66,10 @@ fields are the architect's; never set or estimate them.
   not re-derive it from git and scratch files.
 - **Scope is fixed.** Anything the body did not ask for is a follow-up (§5),
   never a commit here.
+- **`Replaces` means remove or update in-place.** Never leave superseded code,
+  dead tests, stale outputs, or replaced rules behind alongside a new
+  implementation; edit in-place or delete the old path and migrate its callers
+  in the same PR.
 - **Diagnose before you spend.** Before any step that costs money, more
   than a few minutes, or a large diff (a batch, a capture, a migration, a
   paid build), post a checkpoint comment: the diagnosis, the one lever you
@@ -97,7 +104,8 @@ that you believe its acceptance criteria require.
 
 - Base **`{{BASE_BRANCH}}`**. The body follows
   `.github/PULL_REQUEST_TEMPLATE.md`: it opens with `Closes #<n>` and states
-  what was built and every difference from the issue, the gate output, and
+  what was built and every difference from the issue, every item from
+  `## Replaces` accounted for in `## Replaced`, the gate output, and
   each review finding fixed (in its own commit) or declined with a reason.
 - `gh pr create --base {{BASE_BRANCH}} --body-file <file>`; never retype gate
   output.
@@ -132,8 +140,9 @@ differences; comments point to them, never restate them.
 
 **Pickup**
 > Starting on `claude/<n>-<slug>` from `{{BASE_BRANCH}}` at `<sha>`. Drifted:
-> `<file:old → new>` (or "none"). Plan: <one sentence per phase, naming the
-> symbols it changes>.
+> `<file:old → new>` (or "none"). Replacing: <each item from `## Replaces`
+> with the existing symbol/callers read and how it will be removed or updated,
+> or "none">. Plan: <one sentence per phase, naming the symbols it changes>.
 
 **Checkpoint** (one per decision, two sentences)
 > Within bounds: <decision> because <reason>; body said <X>, found <Y>.
@@ -152,6 +161,7 @@ differences; comments point to them, never restate them.
 **Hand-back** (your final message to the architect, at PR-opened; one line
 per field of at most 200 characters, "none" when empty; no tool call after it)
 > **Built:** <one sentence>. PR #<p>.
+> **Replaced:** <each item removed or updated, or "none">.
 > **Differs from the body:** <list, or "nowhere">.
 > **Gate:** <green, or the failing step and its first failure line>.
 > **Review:** `wf review` found <n>; fixed <i>, declined <j>.

@@ -73,13 +73,16 @@ BUILTIN_LANES = {
                     "change introduces (logic, error paths, state, ordering, resource handling)."},
     "spec": {"when": "issue_or_claude_md", "brief": "read `issue.md` and the CLAUDE.md files listed in prep; find "
              "places where the change contradicts the issue's design, numbers or constraints, misses something it "
-             "requires, or breaks a house rule a CLAUDE.md states explicitly (quote the rule)."},
+             "requires, leaves anything listed in `## Replaces` (or `replaces_check` in prep) behind without "
+             "removing or updating it and migrating callers, or breaks a house rule a CLAUDE.md states explicitly "
+             "(quote the rule)."},
     "history": {"when": "history", "brief": "read the history of the touched files (`git log -p` on them, the review "
                 "comments on PRs that last touched them via `gh api`), plus any code the issue says this change "
                 "replaces or ports. Find behaviour the old code or past reviews handled that this change regresses."},
     "reuse": {"when": "always", "brief": "for each function, type, constant, helper or non-trivial block the diff "
               "adds, find an existing equivalent in the codebase that it should have used instead (ast-grep when "
-              "`tools.ast_grep` is true). Report duplication, not defects."},
+              "`tools.ast_grep` is true), and flag any parallel or shadow implementation that overlaps an existing "
+              "path, config key, or handler without replacing or delegating to it. Report duplication, not defects."},
 }
 
 
@@ -141,9 +144,82 @@ def stop_reason(pr, comments):
     return None
 
 
+_RE_SECTION = re.compile(r"(?im)^##\s+Replaces\b[^\n]*\n(.*?)(?=^##\s+|\Z)", re.DOTALL)
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+_NONE_LINE = re.compile(r'^(?:"?none"?|n/?a)\.?$', re.I)
+_BACKTICK = re.compile(r"`([^`\n]+)`")
+_FILE_EXT = re.compile(r"\.(?:py|cs|ts|tsx|js|mjs|cjs|go|md|toml|json|ya?ml|sh|txt|rs|rb|java|kt|swift)$", re.I)
+
+
+def parse_replaces(issue_body):
+    """Items listed under `## Replaces` in an issue body; [] when absent, comment-only, or 'None'."""
+    m = _RE_SECTION.search(issue_body or "")
+    if not m:
+        return []
+    section = _HTML_COMMENT.sub("", m.group(1))
+    items = []
+    for raw in section.splitlines():
+        line = re.sub(r"^\s*(?:[-*]|\d+[.)])\s*", "", raw).strip()
+        if line:
+            items.append(line)
+    if not items or all(_NONE_LINE.match(x) for x in items):
+        return []
+    return items
+
+
+def check_replaces(items, head, deletions):
+    """Deterministic check of `## Replaces` items against the PR head; None when `items` is empty."""
+    if not items:
+        return None
+    paths, symbols = [], []
+    seen_paths, seen_symbols = set(), set()
+    for item in items:
+        tokens = _BACKTICK.findall(item) or re.findall(r"[^\s,;()]+", item)
+        for tok in tokens:
+            t = tok.strip("`.,:;\"'")
+            if not t or _NONE_LINE.match(t):
+                continue
+            if "/" in t or _FILE_EXT.search(t):
+                if t not in seen_paths:
+                    seen_paths.add(t)
+                    paths.append(t)
+            elif re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", t) and len(t) >= 3:
+                if t not in seen_symbols:
+                    seen_symbols.add(t)
+                    symbols.append(t)
+    local = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    checked = local == head
+    still_present, symbol_hits = [], {}
+    if checked:
+        if paths:
+            ls = subprocess.run(["git", "ls-files"], capture_output=True, text=True)
+            if ls.returncode == 0:
+                tracked = set(ls.stdout.splitlines())
+                still_present = sorted(p for p in paths if p in tracked)
+        for sym in symbols:
+            grep = subprocess.run(["git", "grep", "-n", "-F", "--", sym], capture_output=True, text=True)
+            if grep.returncode == 0 and grep.stdout:
+                hits = []
+                for line in grep.stdout.splitlines()[:10]:
+                    parts = line.split(":", 2)
+                    hits.append(f"{parts[0]}:{parts[1]}" if len(parts) >= 2 else line)
+                if hits:
+                    symbol_hits[sym] = hits
+    return {
+        "items": items,
+        "still_present_files": still_present,
+        "remaining_symbol_hits": symbol_hits,
+        "zero_deletions": deletions == 0,
+        "checked_at_head": checked,
+    }
+
+
 def history_lane(files_with_history, issue_body):
     """Run the domain-history lane when there is history to read or replaced code to compare against."""
-    return bool(files_with_history) or bool(_REPLACES.search(issue_body or ""))
+    if parse_replaces(issue_body):
+        return True
+    stripped = _RE_SECTION.sub("", issue_body or "")
+    return bool(files_with_history) or bool(_REPLACES.search(stripped))
 
 
 _GH_HOST = None
@@ -357,10 +433,12 @@ def resolve_tier(tier, since, review, size_prefix, labels, lines):
 
 def resolve_lanes(review, tier, gates):
     """The lanes a tier runs, in its list's order: a `name?` entry only when `gates[<the lane's when>]` holds; each
-    lane its built-in keys overridden by [review.lanes.<name>]; models unset are None."""
+    lane its built-in keys overridden by [review.lanes.<name>]; models unset are None. When `gates.get('replaces')`
+    holds on an un-overridden `light` tier, `spec` is inserted after `correctness`."""
     lanes = review.get("lanes") or {}
+    tiers = review.get("tiers") or {}
     out = []
-    for entry in (review.get("tiers") or {}).get(tier, DEFAULT_TIERS[tier]):
+    for entry in tiers.get(tier, DEFAULT_TIERS[tier]):
         name = _lane_name(entry)
         lane = {"when": "always", "model": None, "opencode_model": None, **BUILTIN_LANES.get(name, {}),
                 **lanes.get(name, {})}
@@ -368,6 +446,12 @@ def resolve_lanes(review, tier, gates):
             continue
         out.append({"name": name, "brief": lane["brief"], "model": lane["model"],
                     "opencode_model": lane["opencode_model"]})
+    if gates.get("replaces") and tier == "light" and "light" not in tiers and not any(x["name"] == "spec" for x in out):
+        spec_lane = {"when": "always", "model": None, "opencode_model": None, **BUILTIN_LANES["spec"],
+                     **lanes.get("spec", {})}
+        idx = next((i + 1 for i, x in enumerate(out) if x["name"] == "correctness"), 0)
+        out.insert(idx, {"name": "spec", "brief": spec_lane["brief"], "model": spec_lane["model"],
+                         "opencode_model": spec_lane["opencode_model"]})
     return out
 
 
@@ -443,7 +527,10 @@ def main(argv):
 
     map_path, map_skipped = _map(out, changed, pr["head"]["sha"])
     claude_md = claude_md_paths(tree_paths, changed)
-    history = not since and history_lane(with_history, issue.get("body") if issue else "")
+    issue_body = issue.get("body") if issue else ""
+    replaces_items = parse_replaces(issue_body)
+    replaces_check = check_replaces(replaces_items, pr["head"]["sha"], pr.get("deletions") or 0)
+    history = not since and history_lane(with_history, issue_body)
     labels_cfg = config.get("labels")
     size_prefix = labels_cfg.get("size_prefix", "effort:") if isinstance(labels_cfg, dict) else "effort:"
     tier = resolve_tier(a.tier, a.since, review, size_prefix,
@@ -458,6 +545,7 @@ def main(argv):
         "diff": str(out / "diff.patch"),
         "omitted_from_diff": omitted,
         "issue": {"number": issue_n, "title": issue["title"], "path": str(out / "issue.md")} if issue else None,
+        "replaces_check": replaces_check,
         "claude_md": claude_md,
         "claude_md_incomplete": tree_truncated,
         "files_with_history": with_history,
@@ -469,7 +557,7 @@ def main(argv):
         "lint": _lint([f for f in changed if f.endswith(".py") and os.path.exists(f)], pr["head"]["sha"]),
         "tier": tier,
         "lanes": resolve_lanes(review, tier, {"always": True, "issue_or_claude_md": bool(issue or claude_md),
-                                              "history": history}),
+                                              "history": history, "replaces": bool(replaces_items)}),
     })
     (out / "prep.json").write_text(json.dumps(prep, indent=2))
     print(out / "prep.json")
