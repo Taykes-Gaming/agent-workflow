@@ -161,7 +161,6 @@ differences; comments point to them, never restate them.
 **Hand-back** (your final message to the architect, at PR-opened; one line
 per field of at most 200 characters, "none" when empty; no tool call after it)
 > **Built:** <one sentence>. PR #<p>.
-> **Replaced:** <each item removed or updated, or "none">.
 > **Differs from the body:** <list, or "nowhere">.
 > **Gate:** <green, or the failing step and its first failure line>.
 > **Review:** `wf review` found <n>; fixed <i>, declined <j>.

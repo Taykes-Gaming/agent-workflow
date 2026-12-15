@@ -72,17 +72,14 @@ BUILTIN_LANES = {
     "correctness": {"when": "always", "brief": "read `diff.patch` and the changed functions in full; find bugs the "
                     "change introduces (logic, error paths, state, ordering, resource handling)."},
     "spec": {"when": "issue_or_claude_md", "brief": "read `issue.md` and the CLAUDE.md files listed in prep; find "
-             "places where the change contradicts the issue's design, numbers or constraints, misses something it "
-             "requires, leaves anything listed in `## Replaces` (or `replaces_check` in prep) behind without "
-             "removing or updating it and migrating callers, or breaks a house rule a CLAUDE.md states explicitly "
-             "(quote the rule)."},
+             "places where the change contradicts the issue's design, numbers or constraints, misses requirements or "
+             "`## Replaces` items (see `replaces_check`), or breaks an explicit CLAUDE.md rule (quote the rule)."},
     "history": {"when": "history", "brief": "read the history of the touched files (`git log -p` on them, the review "
                 "comments on PRs that last touched them via `gh api`), plus any code the issue says this change "
                 "replaces or ports. Find behaviour the old code or past reviews handled that this change regresses."},
     "reuse": {"when": "always", "brief": "for each function, type, constant, helper or non-trivial block the diff "
-              "adds, find an existing equivalent in the codebase that it should have used instead (ast-grep when "
-              "`tools.ast_grep` is true), and flag any parallel or shadow implementation that overlaps an existing "
-              "path, config key, or handler without replacing or delegating to it. Report duplication, not defects."},
+              "adds, find an existing equivalent or parallel/shadow implementation in the codebase (ast-grep when "
+              "`tools.ast_grep` is true). Report duplication, not defects."},
 }
 
 
@@ -167,15 +164,23 @@ def parse_replaces(issue_body):
     return items
 
 
-def check_replaces(items, head, deletions):
+def replaces_flagged(check):
+    """True when `replaces_check` found a potential miss (or could not verify at HEAD)."""
+    if not check:
+        return False
+    return bool(check["still_present_files"] or check["remaining_symbol_hits"]
+                or check["zero_deletions"] or not check["checked_at_head"])
+
+
+def check_replaces(items, head, deletions, local_head=None):
     """Deterministic check of `## Replaces` items against the PR head; None when `items` is empty."""
     if not items:
         return None
     paths, symbols = [], []
     seen_paths, seen_symbols = set(), set()
     for item in items:
-        tokens = _BACKTICK.findall(item) or re.findall(r"[^\s,;()]+", item)
-        for tok in tokens:
+        backticked = _BACKTICK.findall(item)
+        for tok in backticked:
             t = tok.strip("`.,:;\"'")
             if not t or _NONE_LINE.match(t):
                 continue
@@ -187,24 +192,37 @@ def check_replaces(items, head, deletions):
                 if t not in seen_symbols:
                     seen_symbols.add(t)
                     symbols.append(t)
-    local = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        for tok in re.findall(r"[^\s,;()]+", item):
+            t = tok.strip("`.,:;\"'")
+            if t and not _NONE_LINE.match(t) and ("/" in t or _FILE_EXT.search(t)):
+                if t not in seen_paths:
+                    seen_paths.add(t)
+                    paths.append(t)
+    local = local_head if local_head is not None else subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     checked = local == head
     still_present, symbol_hits = [], {}
     if checked:
         if paths:
-            ls = subprocess.run(["git", "ls-files"], capture_output=True, text=True)
+            ls = subprocess.run(["git", "ls-files", "--", *paths], capture_output=True, text=True)
             if ls.returncode == 0:
-                tracked = set(ls.stdout.splitlines())
-                still_present = sorted(p for p in paths if p in tracked)
-        for sym in symbols:
-            grep = subprocess.run(["git", "grep", "-n", "-F", "--", sym], capture_output=True, text=True)
+                still_present = sorted(set(ls.stdout.splitlines()) & set(paths))
+        if symbols:
+            argv = ["git", "grep", "-n", "-F"]
+            for sym in symbols:
+                argv += ["-e", sym]
+            grep = subprocess.run(argv, capture_output=True, text=True)
             if grep.returncode == 0 and grep.stdout:
-                hits = []
-                for line in grep.stdout.splitlines()[:10]:
+                for line in grep.stdout.splitlines():
                     parts = line.split(":", 2)
-                    hits.append(f"{parts[0]}:{parts[1]}" if len(parts) >= 2 else line)
-                if hits:
-                    symbol_hits[sym] = hits
+                    if len(parts) < 3:
+                        continue
+                    loc, text = f"{parts[0]}:{parts[1]}", parts[2]
+                    for sym in symbols:
+                        if sym in text:
+                            hits = symbol_hits.setdefault(sym, [])
+                            if len(hits) < 10 and loc not in hits:
+                                hits.append(loc)
     return {
         "items": items,
         "still_present_files": still_present,
@@ -557,7 +575,7 @@ def main(argv):
         "lint": _lint([f for f in changed if f.endswith(".py") and os.path.exists(f)], pr["head"]["sha"]),
         "tier": tier,
         "lanes": resolve_lanes(review, tier, {"always": True, "issue_or_claude_md": bool(issue or claude_md),
-                                              "history": history, "replaces": bool(replaces_items)}),
+                                              "history": history, "replaces": replaces_flagged(replaces_check)}),
     })
     (out / "prep.json").write_text(json.dumps(prep, indent=2))
     print(out / "prep.json")

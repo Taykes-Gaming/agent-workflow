@@ -323,10 +323,16 @@ class LanesTest(unittest.TestCase):
 
     def test_light_tier_runs_spec_when_issue_has_replaces(self):
         issue_replaces = {"title": "T", "body": "## Replaces\n- `src/old.py` — `old_fn`\n", "labels": []}
-        data = self.run_prep("--tier", "light", issue=issue_replaces)
-        self.assertEqual([x["name"] for x in data["lanes"]], ["correctness", "spec", "reuse"])
-        self.assertIsNotNone(data["replaces_check"])
-        self.assertEqual(data["replaces_check"]["items"], ["`src/old.py` — `old_fn`"])
+        # Clean replaces_check (checked at HEAD, no remaining files/hits, deletions > 0) skips spec on light
+        data_clean = self.run_prep("--tier", "light", issue=issue_replaces, deletions=3)
+        self.assertEqual([x["name"] for x in data_clean["lanes"]], ["correctness", "reuse"])
+        self.assertIsNotNone(data_clean["replaces_check"])
+        self.assertFalse(prep.replaces_flagged(data_clean["replaces_check"]))
+
+        # Flagged replaces_check (e.g. zero deletions) includes spec on light
+        data_flagged = self.run_prep("--tier", "light", issue=issue_replaces, deletions=0)
+        self.assertEqual([x["name"] for x in data_flagged["lanes"]], ["correctness", "spec", "reuse"])
+        self.assertTrue(prep.replaces_flagged(data_flagged["replaces_check"]))
 
         issue_none = {"title": "T", "body": "## Replaces\n\nNone\n", "labels": []}
         data_none = self.run_prep("--tier", "light", issue=issue_none)
@@ -336,8 +342,8 @@ class LanesTest(unittest.TestCase):
         data_no_issue = self.run_prep("--tier", "light")
         self.assertEqual([x["name"] for x in data_no_issue["lanes"]], ["correctness", "reuse"])
 
-        # Explicit [review.tiers].light override is respected
-        data_override = self.run_prep("--tier", "light", issue=issue_replaces,
+        # Explicit [review.tiers].light override is respected even when flagged
+        data_override = self.run_prep("--tier", "light", issue=issue_replaces, deletions=0,
                                       config='[review.tiers]\nlight = ["correctness", "reuse"]\n')
         self.assertEqual([x["name"] for x in data_override["lanes"]], ["correctness", "reuse"])
 
@@ -360,27 +366,33 @@ class ReplacesTest(unittest.TestCase):
     def test_check_replaces(self):
         self.assertIsNone(prep.check_replaces([], "abc1234", 0))
 
+        calls = []
+
         def git_at_head(cmd, **kw):
+            calls.append(cmd)
             if cmd[1] == "rev-parse":
                 return mock.Mock(returncode=0, stdout="abc1234\n", stderr="")
             if cmd[1] == "ls-files":
-                return mock.Mock(returncode=0, stdout="src/old.py\nsrc/new.py\n", stderr="")
+                return mock.Mock(returncode=0, stdout="src/old.py\n", stderr="")
             if cmd[1] == "grep":
-                sym = cmd[-1]
-                if sym == "old_fn":
-                    return mock.Mock(returncode=0, stdout="src/caller.py:12:old_fn()\n", stderr="")
-                return mock.Mock(returncode=1, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="src/caller.py:12:old_fn()\nsrc/other.py:5:legacy_fn()\n", stderr="")
             return mock.Mock(returncode=0, stdout="", stderr="")
 
         with mock.patch.object(prep.subprocess, "run", side_effect=git_at_head):
-            res = prep.check_replaces(["`src/old.py` — `old_fn`"], "abc1234", 0)
+            res = prep.check_replaces(["`src/old.py` — `old_fn` and `legacy_fn`", "Output: legacy JSON format", "Remove docs/old.md"], "abc1234", 0)
         self.assertEqual(res, {
-            "items": ["`src/old.py` — `old_fn`"],
+            "items": ["`src/old.py` — `old_fn` and `legacy_fn`", "Output: legacy JSON format", "Remove docs/old.md"],
             "still_present_files": ["src/old.py"],
-            "remaining_symbol_hits": {"old_fn": ["src/caller.py:12"]},
+            "remaining_symbol_hits": {"old_fn": ["src/caller.py:12"], "legacy_fn": ["src/other.py:5"]},
             "zero_deletions": True,
             "checked_at_head": True,
         })
+        # Single batched grep and scoped ls-files; prose words ("Output", "legacy", "JSON", "format") are not grepped
+        grep_cmds = [c for c in calls if c[1] == "grep"]
+        self.assertEqual(len(grep_cmds), 1)
+        self.assertEqual(grep_cmds[0], ["git", "grep", "-n", "-F", "-e", "old_fn", "-e", "legacy_fn"])
+        ls_cmds = [c for c in calls if c[1] == "ls-files"]
+        self.assertEqual(ls_cmds[0], ["git", "ls-files", "--", "src/old.py", "docs/old.md"])
 
         with mock.patch.object(prep.subprocess, "run",
                                return_value=mock.Mock(returncode=0, stdout="deadbeef\n", stderr="")):
