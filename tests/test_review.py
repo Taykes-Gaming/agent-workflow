@@ -20,6 +20,7 @@ OK = {"is_error": False, "terminal_reason": "completed", "num_turns": 9, "total_
 
 
 REVIEW = "<!-- wf-review -->\n### Review (wf-review)\n\n**Report** (0)\nnone"
+OK_REVIEW = {**OK, "result": REVIEW}
 
 
 def _step(cost, total, write=0):
@@ -137,6 +138,8 @@ class FakeRunner:
 WEB_DENIES = [("gh pr view *--web*", "deny"), ("gh pr view *-w*", "deny"),
               ("gh issue view *--web*", "deny"), ("gh issue view *-w*", "deny")]
 PR = "/repos/brookesy2/Opentrainr"
+REPO = PR.removeprefix("/repos/")
+WEB = "/repos/acme/web"  # where the `web` alias of the test config points
 COMMENT_LISTS = (f"{PR}/pulls/12/reviews", f"{PR}/pulls/12/comments", f"{PR}/issues/12/comments")
 
 
@@ -157,6 +160,18 @@ def posts(gh, path=f"{PR}/pulls/12/comments"):
     def post():
         gh.extra[("GET", path)] = (200, [*gh.extra[("GET", path)][1], {"id": 2, "submitted_at": review._now()}])
     return post
+
+
+def posted_bodies(gh, n=12):
+    """The bodies wf itself posted as conversation comments on the PR."""
+    return [c[2]["body"] for c in gh.calls if c[0] == "POST" and c[1] == f"{PR}/issues/{n}/comments"]
+
+
+FINDINGS = [{"file": "src/wf/gh.py", "line": 41, "summary": "Origin with a port is rejected.",
+             "failure_scenario": "ssh://git@github.com:22/o/r.git raises WfError."},
+            {"file": "README.md", "line": None, "summary": "Install line is stale."}]
+WITH_FINDINGS = {**OK, "num_turns": 0, "local_command": "code_review",
+                 "result": "I found 2 issues.\n\n```json\n" + json.dumps(FINDINGS, indent=2) + "\n```"}
 
 
 def comment_gets(gh):
@@ -191,7 +206,8 @@ class ReviewTest(unittest.TestCase):
         return gh
 
     def test_review_runs_the_builtin_in_a_worktree_at_the_pr_head_and_posts(self):
-        code, out, err = run(["review", "12"], self.posting_pr())
+        gh = with_pr(FakeGh())  # the session posts nothing: wf does
+        code, out, err = run(["review", "12"], gh)
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out, "#12: review posted, $2.38 (90k, +1900k cache)\n")
         git = [c for c in self.runner.calls if c[0] == "git"]
@@ -204,7 +220,7 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(git[-1], ("git", "worktree", "remove", "--force", tree))
         self.assertEqual(self.runner.removed, [self.runner.dir])
         c = self.claude_call()
-        self.assertEqual(c[1:3], ("-p", "/code-review 12 high --comment"))
+        self.assertEqual(c[1:3], ("-p", "/code-review 12 high"))  # never --comment: wf posts
         self.assertEqual(self.runner.cwd, tree)
         for flag, value in (("--model", "opus"), ("--max-budget-usd", "6")):
             self.assertEqual(c[c.index(flag) + 1], value)
@@ -212,7 +228,11 @@ class ReviewTest(unittest.TestCase):
         self.assertIn("issue #11", prompt)
         self.assertIn("gh api repos/brookesy2/Opentrainr/issues/11", prompt)
         self.assertNotIn("House rules", prompt)
+        self.assertIn("No CLAUDE.md applies", prompt)
         self.assertNotIn("Write", c[c.index("--allowedTools"):])
+        self.assertEqual(posted_bodies(gh), ["### Code review (wf review, /code-review high)\n\nReview complete.\n\n"
+                                             "Reviewed at abc1234 from a fresh session.\n"])
+        self.assertEqual(comment_gets(gh), [])  # wf posted it, so there is nothing to look for
         self.assertEqual(len([x for x in self.runner.calls if x[0] == "claude"]), 1)
 
     def test_each_run_spends_onto_the_pr_head_branchs_ledger(self):
@@ -237,45 +257,63 @@ class ReviewTest(unittest.TestCase):
         self.assertFalse((folder / "pr-3-builtin.md").exists())
         self.assertTrue((folder / "pr-12-last.json").exists())
 
-    def test_a_run_that_posts_nothing_fails_and_keeps_the_review(self):
-        denied = {"tool_name": "Bash", "tool_input": {"command": "gh api -X POST repos/x/pulls/12/reviews --input -"}}
-        self.runner.results = [{**OK, "result": "1. A finding.", "num_turns": 0, "permission_denials": [denied]}]
-        code, out, err = run(["review", "12"], with_pr(FakeGh()))
+    def test_wf_posts_the_findings_of_a_run_that_was_denied_its_own_post(self):
+        """The session printed its findings (num_turns 0, a denied `gh api` wrapper) and posted nothing."""
+        denied = {"tool_name": "Bash", "tool_input": {"command": "post() { gh api repos/x/pulls/12/comments -f body=\"$2\"; }\npost 1 x"}}
+        self.runner.results = [{**WITH_FINDINGS, "permission_denials": [denied]}]
+        gh = with_pr(FakeGh())
+        code, out, err = run(["review", "12"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith("#12: review posted, "))
         kept = Path(self.runner.git_dir) / "wf-review" / "pr-12-builtin.md"
-        self.assertEqual((code, out), (1, ""))
-        self.assertIn("review reported success but posted nothing on #12", err)
-        self.assertIn("denied: gh api -X POST repos/x/pulls/12/reviews --input -", err)
-        self.assertIn(f"gh pr comment 12 --body-file {kept}", err)
-        self.assertEqual(kept.read_text(), "1. A finding.\n")
+        [body] = posted_bodies(gh)
+        self.assertEqual(body, kept.read_text())
+        self.assertEqual(body, (
+            "### Code review (wf review, /code-review high)\n\nI found 2 issues.\n\n**Findings** (2)\n"
+            f"1. [`src/wf/gh.py:41`](https://github.com/{REPO}/blob/abc1234/src/wf/gh.py#L41) — "
+            "Origin with a port is rejected.\n   ssh://git@github.com:22/o/r.git raises WfError.\n"
+            f"2. [`README.md`](https://github.com/{REPO}/blob/abc1234/README.md) — Install line is stale.\n"
+            "\nReviewed at abc1234 from a fresh session.\n"))
+        self.assertNotIn(review.MARKER, body)  # prep's "already reviewed" stop is for the wf-review recipe's comment
+        self.assertTrue(review_prep().review_comments([], [], [{"body": body}]).startswith("## Comment"))
         raw = json.loads(kept.with_suffix(".json").read_text())
         self.assertEqual(raw["permission_denials"], [denied])
-        self.assertEqual(self.runner.removed, [self.runner.dir])
 
-    def test_posted_check_makes_no_request_before_the_run(self):
-        gh = self.posting_pr()
-        post, before = self.runner.on_claude, []
-        self.runner.on_claude = lambda: (before.extend(comment_gets(gh)), post())
-        self.assertEqual(run(["review", "12"], gh)[0], 0)
-        self.assertEqual(before, [])
-        self.assertTrue(comment_gets(gh))
-
-    def test_posted_check_stops_at_the_first_new_comment(self):
+    def test_a_failed_post_is_an_error_that_names_the_kept_review(self):
         gh = with_pr(FakeGh())
-        self.runner.on_claude = posts(gh, f"{PR}/issues/12/comments")
-        self.assertEqual(run(["review", "12"], gh)[0], 0)
-        gets = comment_gets(gh)
-        self.assertEqual(len(gets), 1)
-        self.assertRegex(gets[0], r"/issues/12/comments\?since=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ&per_page=1$")
-
-    def test_review_that_posts_nothing_still_fails(self):
-        gh = with_pr(FakeGh())  # its only review was submitted before the run started
+        gh.extra[("POST", f"{PR}/issues/12/comments")] = (403, {"message": "Resource not accessible"})
+        self.runner.results = [WITH_FINDINGS]
         code, out, err = run(["review", "12"], gh)
         kept = Path(self.runner.git_dir) / "wf-review" / "pr-12-builtin.md"
         self.assertEqual((code, out), (1, ""))
-        self.assertIn("review reported success but posted nothing on #12", err)
-        self.assertIn(f"gh pr comment 12 --body-file {kept}", err)
-        self.assertEqual(len(comment_gets(gh)), 3)
-        self.assertEqual(comment_gets(gh)[-1], f"{PR}/pulls/12/reviews?per_page=100")
+        self.assertIn("posting the review on #12 failed", err)
+        self.assertIn(f"gh issue comment 12 --body-file {kept}", err)
+        self.assertIn("**Findings** (2)", kept.read_text())
+        self.assertFalse((kept.parent / "pr-12-last.json").exists())  # not recorded as reviewed
+        self.assertEqual(self.runner.removed, [self.runner.dir])
+
+    def test_a_run_with_no_findings_text_fails_and_posts_nothing(self):
+        gh = with_pr(FakeGh())
+        self.runner.results = [{**OK, "result": ""}]
+        code, out, err = run(["review", "12"], gh)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("review ended with no findings text; nothing was posted on #12", err)
+        self.assertIn("pr-12-builtin.json", err)
+        self.assertEqual(posted_bodies(gh), [])
+
+    def test_builtin_comment_shapes(self):
+        render = lambda text: review.builtin_comment(text, "o/r", "f" * 40, "high", "ghe.example")
+        only_json = render("```json\n[]\n```")
+        self.assertIn("**Findings** (0)\nnone\n", only_json)
+        self.assertIn("Reviewed at ffffffffffff ", only_json)
+        linked = render("```json\n" + json.dumps(FINDINGS[:1]) + "\n```")
+        self.assertIn(f"https://ghe.example/o/r/blob/{'f' * 40}/src/wf/gh.py#L41", linked)
+        # prose that quotes some other JSON, or a block that is not a findings list, is posted as it is
+        other = "1. A finding.\n\n```json\n{\"a\": 1}\n```"
+        self.assertIn(other, render(other))
+        self.assertNotIn("**Findings**", render(other))
+        with self.assertRaisesRegex(WfError, "no findings text"):
+            render("  \n")
 
     def test_a_run_starts_after_the_second_it_began_in(self):
         """A comment the previous run posted earlier in the same second is not this run's."""
@@ -297,18 +335,37 @@ class ReviewTest(unittest.TestCase):
         code, out, _ = run(["review", "12"], self.posting_pr())
         self.assertIn(f"({line['tokens'] // 1000}k, +{line['cache_read'] // 1000}k cache)", out)
 
-    def test_a_review_posted_as_a_pr_review_counts(self):
-        gh = with_pr(FakeGh())
-        self.runner.on_claude = posts(gh, f"{PR}/pulls/12/reviews")
-        self.assertEqual(run(["review", "12"], gh)[0], 0)
-
-    def test_the_review_session_is_unchanged_by_the_check(self):
-        """The check is wf's own API calls: the session's prompt and tools are what they were."""
-        run(["review", "12"], self.posting_pr())
+    def test_the_builtin_session_reads_only_and_is_told_which_commands_it_has(self):
+        """wf posts, so the session gets no posting tool, is told not to post, and is steered off the commands the
+        allow-list denies (`ls CLAUDE.md …; git diff …`, `cd … && cat …`) onto Read, Grep and Glob."""
+        run(["review", "12"], with_pr(FakeGh()))
         c = self.claude_call()
         tools = c[c.index("--allowedTools") + 1:]
-        self.assertEqual(tuple(tools), review.ALLOWED_TOOLS)
-        self.assertEqual(c[c.index("--append-system-prompt") + 1].count("comment"), 0)
+        self.assertEqual(tuple(tools), review.READ_TOOLS)
+        self.assertFalse(set(review.POST_TOOLS) & set(tools))
+        prompt = c[c.index("--append-system-prompt") + 1]
+        self.assertIn("Do not post to the pull request", prompt)
+        self.assertIn(review.TOOL_RULES, prompt)
+        for word in ("`ls`", "`cat`", "`cd`", "`;`", "`&&`", "Read", "Grep", "Glob"):
+            self.assertIn(word, review.TOOL_RULES)
+        for rule in review.READ_TOOLS:  # every command the prompt offers is one the session is allowed
+            if rule.startswith("Bash("):
+                self.assertIn(f"`{rule[5:-3]}`", review.TOOL_RULES)
+
+    def test_fix_round_session_still_posts_its_own_comment_and_is_checked(self):
+        folder = Path(self.runner.git_dir) / "wf-review"
+        folder.mkdir(parents=True)
+        (folder / "pr-12-last.json").write_text(json.dumps({"head": "old5678"}))
+        gh = with_pr(FakeGh())
+        code, _, err = run(["review", "12", "--since", "last"], gh)
+        self.assertEqual(code, 1)
+        self.assertIn("fix-round review reported success but posted nothing on #12", err)
+        c = self.claude_call()
+        self.assertEqual(tuple(c[c.index("--allowedTools") + 1:]), (*review.ALLOWED_TOOLS, "Write"))
+        prompt = c[c.index("--append-system-prompt") + 1]
+        self.assertIn(review.TOOL_RULES, prompt)
+        self.assertNotIn("Do not post", prompt)
+        self.assertEqual(posted_bodies(gh), [])
 
     def test_claude_timeout_is_a_wf_error(self):
         with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("claude", review.TIMEOUT)):
@@ -353,7 +410,7 @@ class ReviewTest(unittest.TestCase):
         code, _, _ = run(["review", "12", "--level", "max"], self.posting_pr(), review='budget_usd = 3\nmodel = "sonnet"')
         self.assertEqual(code, 0)
         c = self.claude_call()
-        self.assertEqual(c[2], "/code-review 12 max --comment")
+        self.assertEqual(c[2], "/code-review 12 max")
         self.assertEqual(c[c.index("--max-budget-usd") + 1], "3")
         self.assertEqual(c[c.index("--model") + 1], "sonnet")
         gh = with_pr(FakeGh())
@@ -390,7 +447,8 @@ class ReviewTest(unittest.TestCase):
         self.runner.results = [{**OK, "result": "1. A finding."}, {**OK, "num_turns": 4, "total_cost_usd": 1.5}]
         code, out, _ = run(["review", "12", "--no-post", "--lean"], with_pr(FakeGh()))
         self.assertEqual(code, 0)
-        self.assertEqual(out.splitlines()[:2], ["#12: findings below, $2.38 (90k, +1900k cache)", "1. A finding."])
+        self.assertEqual(out.splitlines()[:4], ["#12: findings below, $2.38 (90k, +1900k cache)",
+                                                "### Code review (wf review, /code-review high)", "", "1. A finding."])
         self.assertEqual(self.claude_call_for("/code-review")[2], "/code-review 12 high")
         second = self.claude_call_for("/wf-review:review")
         self.assertEqual(re.sub(r" --config \S+", "", second[2]),
@@ -414,32 +472,30 @@ class ReviewTest(unittest.TestCase):
         entries = ledger.read(self.runner.git_dir, "claude/11-x")
         self.assertEqual([e["variant"] for e in entries], ["builtin", "lean"])
 
-    def test_parallel_lean_checks_each_runs_own_post(self):
-        # Only builtin posts (no wf-review marker) -> wf-review fails
+    def test_parallel_lean_wf_posts_the_builtin_and_checks_the_recipes_own_post(self):
+        # The recipe session posted nothing -> wf-review fails, after wf posted the built-in's findings
         gh = with_pr(FakeGh())
-        gh.extra[("GET", f"{PR}/issues/12/comments")] = (200, [{"id": 10, "body": "builtin finding"}])
         self.runner.results = [OK, OK]
-        code, _, err = run(["review", "12", "--lean"], gh)
+        code, out, err = run(["review", "12", "--lean"], gh)
         self.assertEqual(code, 1)
+        self.assertIn("#12: review posted", out)
         self.assertIn("wf-review reported success but posted nothing", err)
+        self.assertEqual(len(posted_bodies(gh)), 1)
 
-        # Only lean posts (has wf-review marker) -> builtin fails
+        # The recipe's comment (wf-review marker) landed -> both succeed
         gh = with_pr(FakeGh())
         gh.extra[("GET", f"{PR}/issues/12/comments")] = (200, [{"id": 11, "body": f"{review.MARKER}\nlean"}])
-        self.runner.results = [OK, OK]
-        code, _, err = run(["review", "12", "--lean"], gh)
-        self.assertEqual(code, 1)
-        self.assertIn("review reported success but posted nothing", err)
-
-        # Both post -> succeeds
-        gh = with_pr(FakeGh())
-        gh.extra[("GET", f"{PR}/issues/12/comments")] = (
-            200, [{"id": 10, "body": "builtin finding"}, {"id": 11, "body": f"{review.MARKER}\nlean"}])
+        self.runner.calls.clear()
         self.runner.results = [OK, OK]
         code, out, err = run(["review", "12", "--lean"], gh)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("#12: review posted", out)
         self.assertIn("#12: wf-review posted", out)
+        self.assertEqual(len(posted_bodies(gh)), 1)
+        builtin, lean = self.claude_call_for("/code-review"), self.claude_call_for("/wf-review:review")
+        self.assertEqual(builtin[2], "/code-review 12 high")
+        self.assertEqual(tuple(builtin[builtin.index("--allowedTools") + 1:]), review.READ_TOOLS)
+        self.assertEqual(tuple(lean[lean.index("--allowedTools") + 1:]), (*review.ALLOWED_TOOLS, "Write"))
 
     def test_json_output(self):
         code, out, _ = run(["review", "12", "--json"], self.posting_pr())
@@ -891,6 +947,46 @@ class TierTest(unittest.TestCase):
         self.assertNotIn("--force", builtin_c[2])
         self.assertTrue(lean_c[2].endswith(" --force"))
 
+    def test_sprint_cadence_skips_single_pr_unless_forced_or_tiered(self):
+        rev = 'cadence = "sprint"\n'
+        code, out, err = run(["review", "12", "--json"], with_pr(FakeGh()), review=rev)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out), {"pr": 12, "skipped": "cadence", "head": "abc1234"})
+        self.assertFalse([c for c in self.runner.calls
+                          if c[0] in ("claude", "opencode") or (c[0] == "git" and c[1] in ("fetch", "worktree"))])
+
+        code, out, _ = run(["review", "12"], with_pr(FakeGh()), review=rev)
+        self.assertEqual((code, out), (0, "#12: skipped (sprint review cadence)\n"))
+
+        self.runner.calls.clear()
+        self.runner.results = [OK]
+        code, _, _ = run(["review", "12", "--force", "--no-post"], with_pr(FakeGh()), review=rev)
+        self.assertEqual(code, 0)
+        self.assertTrue([c for c in self.runner.calls if c[0] == "claude"])
+
+        self.runner.calls.clear()
+        self.runner.results = [OK]
+        code, _, _ = run(["review", "12", "--tier", "sprint", "--no-post"], with_pr(FakeGh()), review=rev)
+        self.assertEqual(code, 0)
+        c = self.claude_call()
+        self.assertIn("xhigh", c[2])
+        self.assertEqual(c[c.index("--max-budget-usd") + 1], "12")
+
+    def test_sprint_tier_budget_override_precedence(self):
+        self.runner.results = [OK]
+        code, _, _ = run(["review", "12", "--tier", "sprint", "--budget", "20", "--no-post"], with_pr(FakeGh()))
+        self.assertEqual(code, 0)
+        c = self.claude_call()
+        self.assertEqual(c[c.index("--max-budget-usd") + 1], "20.0")
+
+        self.runner.calls.clear()
+        self.runner.results = [OK]
+        code, _, _ = run(["review", "12", "--tier", "sprint", "--no-post"], with_pr(FakeGh()),
+                         review="[review.tier.sprint]\nbudget_usd = 15\n")
+        self.assertEqual(code, 0)
+        c = self.claude_call()
+        self.assertEqual(c[c.index("--max-budget-usd") + 1], "15")
+
 
 class FixRoundTest(unittest.TestCase):
     def setUp(self):
@@ -1016,6 +1112,380 @@ class HelpersTest(unittest.TestCase):
     def test_linked_issue(self):
         self.assertEqual(review.linked_issue("Closes #9\n"), 9)
         self.assertIsNone(review.linked_issue("Refs #9"))
+
+
+class SprintReviewModesTest(unittest.TestCase):
+    def setUp(self):
+        self.runner = FakeRunner()
+        patcher = mock.patch.object(review, "RUNNER", self.runner)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.keep = Path(self.runner.git_dir) / "wf-review"
+
+    def _sprint_gh(self):
+        gh = FakeGh()
+        gh.extra = {
+            ("GET", f"{PR}/issues"): (200, [
+                {"number": 10, "labels": [{"name": "sprint-5"}]},
+                {"number": 11, "labels": [{"name": "sprint-5"}]},
+                {"number": 50, "labels": [{"name": "sprint-5"}, {"name": "sprint-record"}]},
+                {"number": 99, "pull_request": {}, "labels": [{"name": "sprint-5"}]},
+            ]),
+            ("GET", f"{PR}/pulls"): (200, [
+                {"number": 21, "body": "Closes #11", "merged_at": "2026-12-19T12:00:00Z", "base": {"sha": "base222"}},
+                {"number": 20, "body": "Closes #10", "merged_at": "2026-12-18T12:00:00Z", "base": {"sha": "base111"}},
+            ]),
+            ("POST", f"{PR}/issues/50/comments"): (201, {"id": 501}),
+        }
+        return gh
+
+    def test_usage_errors_for_missing_target_or_conflicting_flags(self):
+        gh = FakeGh()
+        for argv in (["review"], ["review", "12", "--range", "a..b"],
+                     ["review", "--sprint", "sprint-5", "--lean"], ["review", "--range", "a..b", "--lean"]):
+            self.assertEqual(run(argv, gh)[0], 2, argv)
+        self.assertEqual(gh.calls, [])
+
+    def test_mode2_multi_issue_sprint_pr_uses_builtin_code_review_by_default(self):
+        gh = with_pr(FakeGh(), body="Closes #10\nCloses #11\n")
+        self.runner.results = [OK]
+        self.runner.on_claude = posts(gh)
+        code, out, err = run(["review", "12"], gh, review='cadence = "sprint"\n')
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("#12: review posted (sprint: 2 issues; level xhigh)", out)
+        c = next(c for c in self.runner.calls if c[0] == "claude")
+        self.assertEqual(c[2], "/code-review 12 xhigh")
+        self.assertEqual(c[c.index("--max-budget-usd") + 1], "12")
+        self.assertIn("#10, #11", c[c.index("--append-system-prompt") + 1])
+
+        # --post-to routes Mode 2 to wf-review so it can post to another issue/PR
+        self.runner.calls.clear()
+        gh2 = with_pr(FakeGh(), body="Closes #10\nCloses #11\n")
+        gh2.extra[("POST", f"{WEB}/issues/50/comments")] = (201, {"id": 510})
+        self.runner.results = [OK_REVIEW]
+        self.runner.on_claude = None
+        code, out, err = run(["review", "12", "--post-to", "web#50"], gh2)
+        self.assertEqual((code, err), (0, ""))
+        c2 = next(c for c in self.runner.calls if c[0] == "claude")
+        self.assertIn("/wf-review:review 12 --issues 10,11", c2[2])
+
+    def test_mode2_opencode_honors_post_to(self):
+        gh = with_pr(FakeGh(), body="Closes #10\nCloses #11\n")
+        gh.extra[("POST", f"{WEB}/issues/50/comments")] = (201, {"id": 509})
+        code, out, err = run(["review", "12", "--engine", "opencode", "--post-to", "web#50"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("#12: wf-review posted", out)
+        self.assertTrue(any(m == "POST" and p == f"{WEB}/issues/50/comments" for m, p, _ in gh.calls))
+        self.assertFalse(any(m == "POST" and p == f"{PR}/issues/12/comments" for m, p, _ in gh.calls))
+
+    def test_mode1_sprint_derives_range_and_posts_to_sprint_record(self):
+        gh = self._sprint_gh()
+        self.runner.results = [OK_REVIEW]
+        code, out, err = run(["review", "--sprint", "sprint-5"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("sprint-5: wf-review posted", out)
+        c = next(c for c in self.runner.calls if c[0] == "claude")
+        self.assertIn("/wf-review:review --range base111..abc1234 --issues 10,11", c[2])
+        self.assertIn("--tier sprint", c[2])
+        self.assertTrue(any(m == "POST" and p == f"{PR}/issues/50/comments" for m, p, _ in gh.calls))
+        state = json.loads((self.keep / "sprint-sprint-5-last.json").read_text())
+        self.assertEqual(state["head"], "abc1234")
+
+    def test_mode1_range_no_post_and_post_to_override(self):
+        gh = FakeGh()
+        gh.extra = {("POST", f"{WEB}/issues/50/comments"): (201, {"id": 502})}
+        self.runner.results = [OK_REVIEW]
+        code, out, err = run(["review", "--range", "base000..abc1234"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("abc1234..abc1234: wf-review below", out)
+        self.assertFalse(any(m == "POST" for m, _, _ in gh.calls))
+
+        self.runner.calls.clear()
+        self.runner.results = [OK_REVIEW]
+        code, out, err = run(["review", "--range", "base000..abc1234", "--post-to", "web#50"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("wf-review posted", out)
+        self.assertTrue(any(m == "POST" and p == f"{WEB}/issues/50/comments" for m, p, _ in gh.calls))
+
+    def test_mode1_range_since_last_finds_prior_state_across_heads(self):
+        gh = FakeGh()
+        orig_git = self.runner.git
+        rev_head = ["oldhead"]
+
+        def fake_git(*args, cwd=None):
+            if args[0] == "rev-parse" and args[-1] in ("oldhead", "newhead"):
+                return rev_head[0]
+            if args[0] == "rev-parse" and args[-1] == "base000":
+                return "base000"
+            return orig_git(*args, cwd=cwd)
+
+        with mock.patch.object(self.runner, "git", side_effect=fake_git):
+            self.runner.results = [OK_REVIEW]
+            code, _, err = run(["review", "--range", "base000..oldhead"], gh)
+            self.assertEqual((code, err), (0, ""))
+            self.runner.calls.clear()
+            rev_head[0] = "newhead"
+            self.runner.results = [OK_REVIEW]
+            code, out, err = run(["review", "--range", "base000..newhead", "--since", "last"], gh)
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("fix round since oldhead", out)
+
+    def test_mode1_opencode_engine(self):
+        gh = self._sprint_gh()
+        code, out, err = run(["review", "--sprint", "sprint-5", "--engine", "opencode"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("sprint-5: wf-review posted", out)
+        prep = next(c for c in self.runner.calls if c[0] == "prep")
+        self.assertIn("--range", prep)
+        self.assertIn("base111..abc1234", prep)
+        self.assertIn("--issues", prep)
+        self.assertIn("10,11", prep)
+        self.assertIn("--tier", prep)
+        self.assertIn("sprint", prep)
+        self.assertTrue(any(m == "POST" and p == f"{PR}/issues/50/comments" for m, p, _ in gh.calls))
+        self.assertTrue((self.keep / "sprint-sprint-5-last.json").is_file())
+
+    def test_mode1_since_last_fix_round_and_no_new_commits(self):
+        gh = self._sprint_gh()
+        self.keep.mkdir(parents=True, exist_ok=True)
+        prev = self.keep / "sprint-sprint-5-lean.md"
+        prev.write_text("1. Finding.\n")
+        (self.keep / "sprint-sprint-5-last.json").write_text(json.dumps({"head": "old5678", "review": str(prev)}))
+
+        self.runner.results = [OK_REVIEW]
+        code, out, err = run(["review", "--sprint", "sprint-5", "--since", "last", "--no-post"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("fix round since old5678", out)
+        c = next(c for c in self.runner.calls if c[0] == "claude")
+        self.assertIn(f"--since old5678 --previous {prev} --comments-issue 50", c[2])
+
+        # Bounded pagination: _derive_sprint_range uses sort=updated&direction=desc and stops on page 1
+        pull_gets = [p for m, p, _ in gh.calls if m == "GET" and "/pulls?" in p]
+        self.assertTrue(any("sort=updated&direction=desc&per_page=100&page=1" in p for p in pull_gets))
+        self.assertFalse(any("page=2" in p for p in pull_gets))
+
+        self.runner.calls.clear()
+        (self.keep / "sprint-sprint-5-last.json").write_text(json.dumps({"head": "abc1234", "review": str(prev)}))
+        code, out, err = run(["review", "--sprint", "sprint-5", "--since", "last"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "sprint-5: no commits since abc1234; nothing to review\n")
+        self.assertFalse([c for c in self.runner.calls if c[0] in ("claude", "opencode", "prep")])
+
+    def test_mode1_records_review_spend_on_base_branch_ledger(self):
+        from wf import ledger
+        gh = self._sprint_gh()
+        self.runner.results = [OK_REVIEW]
+        code, _, err = run(["review", "--sprint", "sprint-5"], gh)
+        self.assertEqual((code, err), (0, ""))
+        entries = ledger.read(Path(self.runner.git_dir), "dev")
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["kind"], "review")
+        self.assertEqual(entries[0]["target"], "sprint-sprint-5")
+        self.assertEqual(entries[0]["tokens"], 90050)
+
+    def test_mode1_missing_marker_raises_and_does_not_post(self):
+        gh = self._sprint_gh()
+        self.runner.results = [{**OK, "result": "Stopped: draft PR."}]
+        code, _, err = run(["review", "--sprint", "sprint-5"], gh)
+        self.assertEqual(code, 1)
+        self.assertIn("no <!-- wf-review --> marker", err)
+        self.assertFalse(any(m == "POST" for m, _, _ in gh.calls))
+
+    def test_sprint_tier_skip_applies_to_modes_1_and_3(self):
+        gh = self._sprint_gh()
+        code, out, err = run(["review", "--sprint", "sprint-5"], gh, review="[review.tier.sprint]\nskip = true\n")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("sprint-5: skipped (sprint:", out)
+        self.assertFalse([c for c in self.runner.calls if c[0] in ("claude", "opencode")])
+
+        gh_batch = FakeGh()
+        gh_batch.extra = {
+            ("GET", f"{PR}/pulls/101"): (200, {"number": 101, "title": "P1", "body": "Closes #10"}),
+            ("GET", f"{PR}/pulls/102"): (200, {"number": 102, "title": "P2", "body": "Closes #11"}),
+        }
+        code, out, err = run(["review", "101", "102"], gh_batch, review="[review.tier.sprint]\nskip = true\n")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("PRs #101, #102: skipped (sprint:", out)
+        self.assertFalse([c for c in self.runner.calls if c[0] in ("claude", "opencode")])
+
+
+class BatchReviewMode3Test(unittest.TestCase):
+    def setUp(self):
+        self.runner = FakeRunner()
+        patcher = mock.patch.object(review, "RUNNER", self.runner)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.keep = Path(self.runner.git_dir) / "wf-review"
+
+    def _batch_gh(self):
+        gh = FakeGh()
+        gh.extra = {
+            ("GET", f"{PR}/issues"): (200, [
+                {"number": 10, "labels": [{"name": "sprint-5"}]},
+                {"number": 11, "labels": [{"name": "sprint-5"}]},
+                {"number": 50, "labels": [{"name": "sprint-5"}, {"name": "sprint-record"}]},
+            ]),
+            ("GET", f"{PR}/pulls"): (200, [
+                {"number": 101, "title": "First", "body": "Closes #10", "draft": False},
+                {"number": 102, "title": "Second", "body": "Closes #11", "draft": False},
+                {"number": 103, "title": "Draft", "body": "Closes #11", "draft": True},
+            ]),
+            ("GET", f"{PR}/pulls/101"): (200, {"number": 101, "title": "First", "body": "Closes #10"}),
+            ("GET", f"{PR}/pulls/102"): (200, {"number": 102, "title": "Second", "body": "Closes #11"}),
+            ("POST", f"{WEB}/issues/50/comments"): (201, {"id": 501}),
+            ("POST", f"{PR}/issues/50/comments"): (201, {"id": 501}),
+            ("POST", f"{PR}/issues/101/comments"): (201, {"id": 601}),
+            ("POST", f"{PR}/issues/102/comments"): (201, {"id": 602}),
+        }
+        return gh
+
+    def test_usage_errors_for_batch_flags(self):
+        gh = self._batch_gh()
+        for argv in (
+            ["review", "--open"],
+            ["review", "101", "--sprint", "sprint-5", "--open"],
+            ["review", "--sprint", "sprint-5", "--open", "--range", "a..b"],
+            ["review", "101", "102", "--lean"],
+            ["review", "101", "102", "--since", "abc1234"],
+        ):
+            self.assertEqual(run(argv, gh)[0], 2, argv)
+
+    def test_split_findings_by_pr(self):
+        text = (
+            "<!-- wf-review -->\n### Review (wf-review)\n\n"
+            "**Report** (3)\n"
+            "1. **[PR #101] Bug A** — major, likely. Breaks A.\n"
+            "2. **[PR 102] Bug B** — major, likely. https://github.com/o/r/blob/abc/b.py#L1-L2\n"
+            "3. **Untagged C** — minor, plausible. https://github.com/o/r/blob/abc/a.py#L5-L6\n\n"
+            "**Reuse** (1)\n"
+            "- **[cross-pr] Shared issue** duplicates helper.\n\n"
+            "**Noted** (0)\nnone\n\n"
+            "<details><summary>Dropped (1)</summary>\n\n"
+            "- [PR #101] False positive — not a bug\n"
+            "</details>\n\n"
+            "Lanes: correctness, reuse.\n"
+        )
+        per_pr, cross_pr = review._split_findings_by_pr(
+            text, [101, 102], pr_files={101: {"a.py"}, 102: {"b.py"}})
+        self.assertIn("**Bug A**", per_pr[101])
+        self.assertIn("Untagged C", per_pr[101])
+        self.assertNotIn("[PR #101]", per_pr[101])
+        self.assertNotIn("False positive", per_pr[101])
+        self.assertIn("**Bug B**", per_pr[102])
+        self.assertIn("[cross-pr] Shared issue", cross_pr)
+
+    def test_mode3_explicit_prs_consolidated_and_per_pr_posting(self):
+        gh = self._batch_gh()
+        self.runner.results = [OK_REVIEW]
+        code, out, err = run(["review", "101", "102", "--post-to", "web#50"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("PRs #101, #102: wf-review posted", out)
+        self.assertTrue(any(m == "POST" and p == f"{WEB}/issues/50/comments" for m, p, _ in gh.calls))
+        state = json.loads((self.keep / "batch-101-102-last.json").read_text())
+        self.assertEqual(state["pr_heads"], {"101": "abc1234", "102": "abc1234"})
+
+        # per-pr mode splits findings to #101, #102 and cross-pr to #50
+        gh.calls.clear()
+        batch_text = (
+            "<!-- wf-review -->\n### Review (wf-review)\n\n"
+            "**Report** (2)\n"
+            "1. **[PR #101] Bug A** — major, likely. Breaks.\n"
+            "2. **[cross-pr] Shared** — major, likely. Both.\n"
+        )
+        self.runner.results = [{**OK, "result": batch_text}]
+        code, out, err = run(["review", "101", "102", "--post-mode", "per-pr", "--post-to", "web#50"], gh)
+        self.assertEqual((code, err), (0, ""))
+        posted_paths = [p for m, p, _ in gh.calls if m == "POST"]
+        self.assertIn(f"{PR}/issues/101/comments", posted_paths)
+        self.assertIn(f"{PR}/issues/102/comments", posted_paths)
+        self.assertIn(f"{WEB}/issues/50/comments", posted_paths)
+
+        # per-pr without post_target prints cross-pr findings to stdout instead of dropping them
+        gh.calls.clear()
+        self.runner.results = [{**OK, "result": batch_text}]
+        code, out, err = run(["review", "101", "102", "--post-mode", "per-pr"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("[cross-pr] Shared", out)
+
+    def test_mode3_sprint_open_discovers_open_prs(self):
+        gh = self._batch_gh()
+        self.runner.results = [OK_REVIEW]
+        code, out, err = run(["review", "--sprint", "sprint-5", "--open"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("sprint-5 (PRs #101, #102): wf-review posted", out)
+        c = next(c for c in self.runner.calls if c[0] == "claude")
+        self.assertIn("--prs ", c[2])
+        self.assertIn("--issues 10,11", c[2])
+        fetches = [c for c in self.runner.calls if c[:2] == ("git", "fetch")]
+        self.assertEqual(len(fetches), 1)
+        self.assertIn("+pull/101/head:refs/wf-review/pr-101", fetches[0])
+        self.assertIn("+pull/102/head:refs/wf-review/pr-102", fetches[0])
+
+    def test_mode3_merge_conflict_fails_fast_with_real_git(self):
+        repo_dir = Path(tempfile.mkdtemp())
+        scratch = Path(tempfile.mkdtemp())
+        tree = str(scratch / "batch")
+        subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+        (repo_dir / "a.py").write_text("line = 1\n")
+        subprocess.run(["git", "add", "a.py"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo_dir, check=True)
+        base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip()
+
+        subprocess.run(["git", "checkout", "-q", "-b", "pr101", base_sha], cwd=repo_dir, check=True)
+        (repo_dir / "a.py").write_text("line = 101\n")
+        subprocess.run(["git", "commit", "-qam", "pr101"], cwd=repo_dir, check=True)
+        h101 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip()
+
+        subprocess.run(["git", "checkout", "-q", "-b", "pr102", base_sha], cwd=repo_dir, check=True)
+        (repo_dir / "a.py").write_text("line = 102\n")
+        subprocess.run(["git", "commit", "-qam", "pr102"], cwd=repo_dir, check=True)
+        h102 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip()
+
+        class RealGitRunner:
+            def git(self, *args, cwd=None):
+                return review.run_git(*args, cwd=cwd or str(repo_dir))
+
+        entries = [
+            {"number": 101, "title": "P1", "head": h101, "issues": [10]},
+            {"number": 102, "title": "P2", "head": h102, "issues": [11]},
+        ]
+        try:
+            with self.assertRaises(WfError) as cm:
+                review._merge_batch_worktree(RealGitRunner(), str(scratch), tree, base_sha, entries)
+            msg = str(cm.exception)
+            self.assertIn("PR #102", msg)
+            self.assertIn("#101", msg)
+            self.assertIn("a.py", msg)
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", tree], cwd=repo_dir, capture_output=True)
+
+    def test_mode3_batch_since_last_skips_unchanged_and_diffs_changed(self):
+        gh = self._batch_gh()
+        self.keep.mkdir(parents=True, exist_ok=True)
+        prev = self.keep / "batch-101-102-lean.md"
+        prev.write_text("1. Finding.\n")
+        (self.keep / "batch-101-102-last.json").write_text(json.dumps({
+            "head": "abc1234", "pr_heads": {"101": "abc1234", "102": "abc1234"}, "review": str(prev)}))
+
+        code, out, err = run(["review", "101", "102", "--since", "last"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("no new commits since last review; nothing to review", out)
+        self.assertFalse([c for c in self.runner.calls if c[0] in ("claude", "opencode", "prep")])
+
+        # When PR #102 has a new head, fix round runs with --since and updates pr_heads
+        (self.keep / "batch-101-102-last.json").write_text(json.dumps({
+            "head": "oldcomb", "pr_heads": {"101": "abc1234", "102": "old102"}, "review": str(prev)}))
+        self.runner.results = [OK_REVIEW]
+        code, out, err = run(["review", "101", "102", "--since", "last", "--no-post"], gh)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("fix round since abc1234", out)
+        c = next(c for c in self.runner.calls if c[0] == "claude")
+        self.assertIn("--since abc1234", c[2])
+        self.assertIn(f"--previous {prev}", c[2])
+        state = json.loads((self.keep / "batch-101-102-last.json").read_text())
+        self.assertEqual(state["pr_heads"], {"101": "abc1234", "102": "abc1234"})
 
 
 if __name__ == "__main__":

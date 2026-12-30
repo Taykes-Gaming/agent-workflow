@@ -161,8 +161,8 @@ Check the PR template's sections **in order**, refusing on the first miss:
 4. *Review*: `wf review <pr>` was run on the open PR (a fresh-session review,
    posted on the PR) and its comment linked; every finding is fixed in its
    own commit or declined in writing. A review by the implementer's own
-   session does not count. A configured `wf review` skip (`skip_doc_only` or
-   `[review.tier.<name>].skip`) satisfies this check.
+   session does not count. A configured `wf review` skip (`skip_doc_only`,
+   `[review.tier.<name>].skip`, or `cadence = "sprint"`) satisfies this check.
 5. *Docs amended* per the body's Docs owed.
 
 A miss goes back to the same implementer agent by message; each send-back is
@@ -200,8 +200,9 @@ issue itself: `Closes #n` is honoured only on a merge to the default branch.
 1. **Sweep** open issues: shipped, superseded, folded, or kept with notes.
    Record the result on the sprint-record issue.
 2. **Audit** (standard for multi-slice sprints; optional for single-slice
-   sprints — a fresh read-only session): `/code-review` over the sprint's
-   commit range looking for cross-slice inconsistency, duplicated helpers,
+   sprints — a fresh read-only session): run `wf review --sprint sprint-<N>`
+   (or `wf review --range <base>..<head>`, or `wf review --sprint sprint-<N> --open`
+   pre-merge) looking for cross-slice inconsistency, duplicated helpers,
    and dead code, plus the project's own invariant checks. Fix the
    findings in a follow-up batch or file them as issues.
 3. **Metrics**: `wf spend {{ALIAS}}#<record>`, in the checkout the

@@ -66,6 +66,9 @@ fields are the architect's; never set or estimate them.
   not re-derive it from git and scratch files.
 - **Scope is fixed.** Anything the body did not ask for is a follow-up (§5),
   never a commit here.
+- **Reuse first.** Before writing a new helper or utility, run `wf map <keyword>`
+  to check for existing implementations: reuse (≥80% fit) or extend an existing
+  helper rather than creating a parallel one, and run `wf dupes` before pushing.
 - **`Replaces` means remove or update in-place.** Never leave superseded code,
   dead tests, stale outputs, or replaced rules behind alongside a new
   implementation; edit in-place or delete the old path and migrate its callers
@@ -112,9 +115,11 @@ that you believe its acceptance criteria require.
 - The review gate is `wf review <PR number>`, run on the open PR. It runs a
   review from a **fresh session** at the PR's head and posts the findings on
   the PR. A review by the session that wrote the change does not satisfy the
-  gate. If `wf review` prints `skipped (doc-only PR)` or `skipped (<tier>)`
-  per `.workflow.toml`, record that in the PR's Review section—it satisfies
-  the review step.
+  gate. If `wf review` prints `skipped (doc-only PR)`, `skipped (<tier>)`, or
+  `skipped (sprint review cadence)` per `.workflow.toml`, record that in the
+  PR's Review section—it satisfies the review step. (When `.workflow.toml` sets
+  `[review] cadence = "sprint"`, skip invoking `wf review` entirely and record
+  `skipped (sprint review cadence)` directly.)
 - Move Status to **In review** (`wf move {{ALIAS}}#<n> review`) and post the
   PR-opened comment on the issue.
 - After a fix round, review only the new commits: `wf review <PR number>

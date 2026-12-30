@@ -25,7 +25,7 @@ from . import changed as changed_files
 
 NEEDS_CONFIG = False
 DEFAULTS = {"budget": 2000, "languages": ["python", "csharp", "typescript", "tsx", "javascript", "go"],
-            "scip": [], "index": [], "base": None, "env": {}, "common": codemap.COMMON_SHARE}
+            "scip": [], "index": [], "base": None, "env": {}, "common": codemap.COMMON_SHARE, "shared": []}
 
 
 def add_parser(sub, parents):
@@ -79,7 +79,7 @@ def text_map(cfg, cwd=None, terms=(), text="", budget=None):
     blocker."""
     try:
         g, s = graph(cfg, runner=codemap.Runner(cwd))
-        body, info = codemap.code_map(g, terms, text, budget or s["budget"], common=s["common"])
+        body, info = codemap.code_map(g, terms, text, budget or s["budget"], common=s["common"], shared=s["shared"])
     except (WfError, OSError, ValueError):  # no git, no ast-grep, an unwritable cache, unreadable output
         return ""
     return header(info) + ("\n" + body if body else "")
@@ -126,5 +126,5 @@ def run(args, cfg, board):
             text = sys.stdin.read() if args.text == "-" else Path(args.text).read_text()
         except OSError as e:
             raise WfError(f"cannot read {args.text}: {e.strerror}") from None
-    body, info = codemap.code_map(g, terms, text, args.budget or s["budget"], common=s["common"])
+    body, info = codemap.code_map(g, terms, text, args.budget or s["budget"], common=s["common"], shared=s["shared"])
     yield header(info) + ("\n" + body if body else ""), {"map": body, **info}

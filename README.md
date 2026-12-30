@@ -229,13 +229,14 @@ Every command takes `--json` (one JSON object per action on stdout) and
 | `wf fields [--create]` | The configured `[fields]` the board lacks, and a Status whose options miss a `[status]` name. `--create` creates each missing field over REST with the type and options wf expects (Model starts with `opus`, `sonnet`, `haiku`, `fable`); it never alters an existing field, since rewriting a single-select's options regenerates every option id and blanks the column. Use it for a new board and after an upgrade that adds fields. |
 | `wf board [--check]` | First a drift line — items Done but open, and closed but not Done; `drift: none` is the normal — any fix stream past its cap (`labels.fix_prefix`), and, when `cache_ktokens` or `review_ktokens` is not configured, a warning with the `[fields]` entries to add and `wf fields --create`. Then open items in Status order, then (when Deploy is configured) Done items not live (Deploy neither Production nor n/a): `<ref> <size> <status> <title>`, titles cut to 60 characters, at most 40 lines then `… and N more`. `--check` exits 1 on drift or a stream past its cap; the fields warning never fails it. With `--json` each item record has `ref`, `title` and every configured field by its `[fields]` key (`null` when unset). |
 | `wf report <label> [--model M]` | The sprint metrics table in markdown, one row per Model, over items carrying the label: Slices, Size mix, Review findings, Fix rounds, Agent kTokens, kTokens / slice, Turns, and Cache kTokens and Review kTokens when configured. The sprint record, if it carries the label, is a last `orchestrator` row. `--model` keeps one row and drops it. |
-| `wf spend <record-ref> [--since TIME]` | The orchestrator's spend onto the sprint-record issue: the `session` lines of the base branch's ledger (`gate.base`, `opencode.base`, then `dev`), each measured from the record's creation (or `--since`) to its close or now. Sets Agent kTokens, and Cache kTokens and Turns when configured; never Model. Recomputed each run, so it never counts twice. Refuses an issue without the record label. |
+| `wf spend <record-ref> [--since TIME]` | The orchestrator's spend onto the sprint-record issue: the `session` lines of the base branch's ledger (`gate.base`, `opencode.base`, then `dev`), each measured from the record's creation (or `--since`) to its close or now, plus any `review` lines on the base branch within that window when `review_ktokens` is configured. Sets Agent kTokens, and Cache kTokens, Turns, and Review kTokens when configured; never Model. Recomputed each run, so it never counts twice. Refuses an issue without the record label. |
 | `wf hook` | Claude Code's SubagentStop and Stop hooks (the `wf-setup` plugin runs it): reads the event on stdin and appends an `agent` or `session` line to the ledger. Prints nothing and always exits 0. Needs no config or network. |
 | `wf deploy-report [--all]` | Done items whose Deploy is not Production or n/a — merged work that is not live. Prints the first 40 and `… and N more` (as `wf board` does); `--all` prints every one, and `--json` always has one record per item. |
 | `wf dispatch <ref> --engine opencode [--model M] [--variant V] [--steps N] [--resume [--message TEXT]]` | Runs the OpenCode implementer seat on an issue in its own worktree (capped at `--steps`, default 250, with a live polling-loop watchdog), logs it under `.git/wf-dispatch/<n>/`, exits with opencode's status and prints the `wf merged` flags ([docs/dispatch.md](docs/dispatch.md#the-opencode-seat)). |
 | `wf gate [--keep-going] [--all] [--base B] [--only-failures] [--watch [GLOB…]]` | Runs the `[gate]` steps from the repository's top level and prints one line per step: `ok`, `skip`, or `FAIL` with the first failure line and the log path. Full output per step is kept in `<git-dir>/wf-gate/`. Stops at the first failure unless `--keep-going`; `--all` runs `[gate.when]` steps whatever changed. A step with `xml` passes only if that NUnit 3 file exists afterwards with no failed test. `--only-failures` prints only the `FAIL` lines and the summary. `--watch` keeps running after the first run: it polls the tracked and untracked files (only those matching the globs, when given) about once a second, waits for a quiet second after a change, reruns the gate and prints only the steps that flipped plus one summary such as `gate: 1 failed (lint flipped to FAIL)` or `gate: green (unchanged)`; nothing is printed while nothing changes. Ctrl-C ends it with the last run's exit status. Exits 1 on any failure. Needs no network. |
 | `wf checkpoint [TEXT…] [--clear]` | The current branch's progress note, kept in `<git-common-dir>/wf-checkpoint/<branch>.md`: appends a timestamped line, prints the last 20 lines of the note with no text, after a first line `… N earlier lines (--all)` when it cut some (`--all` prints it whole; `--json` has the same cap and a `more` record), or empties it. `wf dispatch --resume` hands its last 10 lines to the session. Needs no config or network. |
-| `wf map [SEED…] [--text FILE] [--changed [--base REF]] [--budget N] [--refresh]` | The definitions most related to the seed (symbol names, paths, the identifiers and paths in a file, or the files changed against a branch), ranked by personalized PageRank over the symbol graph and cut to the token budget, grouped by file with `start-end` line ranges and signature. Prose seeds in tiers (code spans, then identifier-shaped tokens, then plain words, those past a stoplist of names most files use), and the first line says whether the map is identifier- or prose-seeded; agents call it over Bash instead of searching; `wf dispatch` and `wf review` add it to their packs ([docs/map.md](docs/map.md)). Needs ast-grep; files a `[map].scip` index covers use its resolved references instead; no config or network. |
+| `wf map [SEED…] [--text FILE] [--changed [--base REF]] [--budget N] [--refresh]` | The definitions most related to the seed (symbol names, paths, the identifiers and paths in a file, or the files changed against a branch), ranked by personalized PageRank over the symbol graph and cut to the token budget, grouped by file with `start-end` line ranges and signature (plus any `[map].shared` utility files pinned first). Prose seeds in tiers (code spans, then identifier-shaped tokens, then plain words, those past a stoplist of names most files use), and the first line says whether the map is identifier- or prose-seeded; agents call it over Bash instead of searching; `wf dispatch` and `wf review` add it to their packs ([docs/map.md](docs/map.md)). Needs ast-grep; files a `[map].scip` index covers use its resolved references instead; no config or network. |
+| `wf dupes [--base REF] [--range BASE..HEAD] [--files FILE…] [--threshold F] [--include-tests] [--fail] [--refresh]` | Deterministic duplicate and near-duplicate symbol detector over the `codemap` graph: compares newly added symbols in the diff against existing symbols and each other (exact name, normalized token overlap, and normalized 3-line body shingles). Excludes test files by default. `review_prep.py` runs it into `prep.json` (`dupes_check`) for the `reuse` lane (and `when = "dupes"`). |
 | `wf show TARGET… [--imports]` | Prints only the named symbol bodies or line ranges (`path:symbol`, `path:Parent.child`, `path:start-end`, or bare `symbol`), replacing whole-file reads when only a few symbols are needed. Needs ast-grep for symbol targets; no config or network. |
 | `wf index` | Runs the `[map].index` commands (SCIP indexers, each with its own `out`, `[map].env` added) so `wf map` ranks over resolved references rather than name matches in the files they cover, sends each command's output to `<git-dir>/wf-index/<step>.log` and prints one line per command (`ok` or `FAIL`, the exit status, the log path, and for a failure its first failure line, also `detail` in `--json`), then the files and definitions each index covers. |
 | `wf wait [PRESET] (--file PATH \| --run CMD \| --pid PID \| --resume) [--until RE] [--fail RE \| --no-fail] [--timeout DUR] [--context N]` | Blocks until a log matches `--until` or `--pid` exits, and prints only the matching/tail lines and log path; exit 0. `--until` is required for `--file` alone and optional with `--pid`, `--run` or `--resume`. `--fail` is opt-in (off by default; `--no-fail` or `--fail ""` clears a preset's `fail`) and exits 1 on match; `--run` dying first exits 1 with its status and first failure line; `--timeout` (default 20m) exits 124 with the log's last line. `--run` starts the command in its own session with its output under `<git-dir>/wf-wait/<n>.log`, and leaves it running after a match; `--resume` re-attaches to the last one after a dropped session. A `[wait.<name>]` preset supplies any of the flags. Needs no network. |
@@ -373,18 +374,22 @@ budget_usd = 6
 `(Nk, +Mk cache)` is the run's tokens (input + output + cache writes) and its
 cache reads, the same two numbers its spend-ledger line records.
 
-"review posted" means a new review or comment is on the PR: after the run wf
-looks for a conversation comment, inline comment or review newer than the
-run's start (at most three single-page requests), and exits 1 if none landed
-(a headless run that is denied a tool still reports success), naming any
-denied commands. Each run's
+"review posted" means wf posted the findings as one comment on the PR: the
+built-in `/code-review` session only reads and ends with its findings, and wf
+renders them (each linked to the head commit) and posts them with its own
+REST call, exiting 1 if that call fails. The session is not asked to post
+(`--comment` rarely did in a headless run: it missed the flag or was denied
+the command it posted with). The wf-review recipe (`--lean`, `--since`) posts
+its own comment, so there wf looks for a comment newer than the run's start
+and exits 1 if none landed, naming any denied commands. Each run's
 result is kept in `.git/wf-review/pr-<n>-<variant>.md` (and `.json`), so a
 failed post is sent with `gh pr comment <n> --body-file <that file>` instead
-of a rerun. The check is wf's own API calls; the review session's prompt and
-tools are unchanged, so it costs no extra model tokens.
+of a rerun.
 
 The review session may read the checkout and run `gh` and read-only `git`
-and `ast-grep` commands; deny rules stop `git … --output=<file>` and
+and `ast-grep` commands, one per call (its prompt says so, and points it at
+Read, Grep and Glob in place of `ls`, `cat` and joined commands, which are
+denied); deny rules stop `git … --output=<file>` and
 ast-grep's rewrite flags, which would otherwise write files.
 
 The cost shown is API-equivalent (what the tokens would cost at list price);
@@ -392,7 +397,7 @@ on a subscription it draws on the plan's allowance.
 
 #### Spending less: size tiers and fix rounds
 
-**Tiers** scale the review to the slice. `--tier light|standard|deep` picks
+**Tiers** scale the review to the slice. `--tier light|standard|deep|sprint` picks
 one; with `tiered = true` under `[review]`, wf reads the size label
 (`effort:XS`…) on the issue the PR closes, or goes by the diff's changed lines
 when there is none (up to 150 light, up to 800 standard, more deep):
@@ -402,6 +407,7 @@ when there is none (up to 150 light, up to 800 standard, more deep):
 | light | XS, S | `/code-review` at `medium` | correctness, reuse (plus spec when `replaces_check` flags a potential miss) |
 | standard | M | at the configured level (`high`) | correctness, spec when there is an issue or CLAUDE.md, reuse, history when there is history |
 | deep | L, XL | at `xhigh` | correctness, spec when there is an issue or CLAUDE.md, reuse, history |
+| sprint | sprint | at `xhigh`, budget $12 | correctness, spec (sharded above `spec_shard_above`), reuse, history when there is history |
 
 `--level` still wins over the tier. `plugins/wf-setup/templates/workflow.toml`
 enables `tiered = true` by default; omitting `tiered` in an existing
@@ -410,9 +416,18 @@ enables `tiered = true` by default; omitting `tiered` in an existing
 For faster `XS`/`S` loops, `[review]` also supports `skip_doc_only = true`
 (skips review when every changed file is `.md`, `.txt`, `.rst`, `LICENSE*`, or
 under `docs/`, unless `--tier` or `--since` is passed) and per-tier overrides
-under `[review.tier.<light|standard|deep|fix>]` (`engine`, `model`, `level`,
+under `[review.tier.<light|standard|deep|sprint|fix>]` (`engine`, `model`, `level`,
 `budget_usd`, `opencode_model`, `lane_model`, `skip`); explicit CLI flags
 always win. See [docs/fast-loop-spike.md](docs/fast-loop-spike.md).
+
+#### Whole-sprint reviews
+
+To review an entire sprint at once instead of per-PR:
+
+- **Config:** set `cadence = "sprint"` under `[review]` so single-PR `wf review <pr>` skips cleanly (`skipped (sprint review cadence)`) unless `--force`, `--tier`, or `--since` is passed. Optional keys: `batch_post = "consolidated" | "per-pr"` (default `"consolidated"`), `spec_shard_above = 5` (shards `spec` into `spec-#<n>` per story when exceeded).
+- **Mode 1 — Post-merge range:** `wf review --sprint <label>` (derives the commit range from merged PRs, or `--base <sha>`) or `wf review --range <base>..<head>` reviews the combined diff against all sprint issues and posts to the sprint-record issue (or `--post-to <ref>` / `--no-post`). Supports `--since last`.
+- **Mode 2 — Sprint branch PR:** `wf review <pr> [--sprint <label>]` auto-detects multiple `Closes #N` refs and runs at `sprint` tier (`xhigh`, $12), using built-in `/code-review` on the `claude` engine (or `wf-review` with `--since`, `--post-to`, or `--engine opencode`), posting to the PR.
+- **Mode 3 — Batch of open PRs:** `wf review <pr1> <pr2> ...` or `wf review --sprint <label> --open` builds a temporary merge tree and fails fast on any conflict. `--post-mode consolidated|per-pr` posts either one consolidated review or splits `[PR #<n>]` findings onto each PR (with cross-PR findings on the sprint record). Supports `--since last`.
 
 **Custom lanes.** The lanes the wf-review recipe runs (under opencode, with
 `--lean`, in a fix round, or as `/wf-review:review`) are configurable per
@@ -422,7 +437,7 @@ no cap.
 ```toml
 [review.lanes.security]     # a new lane, or a built-in name to override any of its keys
 brief = "find injection, authorization and secret-handling bugs the change introduces"
-when = "always"             # always | issue_or_claude_md | history
+when = "always"             # always | issue_or_claude_md | history | dupes
 model = "opus"              # optional: the Claude recipe's lane model (sonnet | opus | haiku | fable)
 opencode_model = "anthropic/claude-opus-5-5"  # optional: the opencode engine's provider/model
 

@@ -39,26 +39,33 @@ deploy_prefix = "deploy:"
 
 [review]                    # defaults for `wf review`; uncomment keys below to override
 tiered = true               # review depth from the issue's size label (light/standard/deep)
+# cadence = "pr"            # "pr" (default) | "sprint" (skip single-PR reviews; review whole sprint at once)
+# batch_post = "consolidated" # "consolidated" (default) | "per-pr" for Mode 3 batch PR reviews
+# spec_shard_above = 5      # shard spec lane into spec-#<n> when a sprint review covers more than N issues
 # skip_doc_only = true      # skip review when PR only touches docs/prose files
 # level = "high"
 # model = "opus"
 # budget_usd = 6
-# [review.tier.light]       # per-tier overrides (light | standard | deep | fix); CLI flags win
+# [review.tier.light]       # per-tier overrides (light | standard | deep | sprint | fix); CLI flags win
 # model = "sonnet"
 # level = "low"
 # engine = "opencode"       # or route light reviews to opencode / set skip = true
 # engine = "claude"          # or "opencode" (2.1+): the wf-review recipe under opencode
 # opencode_model = "anthropic/claude-sonnet-5-5"
 # lane_model = "anthropic/claude-haiku-4-5"
+# [review.tier.sprint]
+# budget_usd = 12
+# level = "xhigh"
 # [review.tiers]            # the wf-review lanes per tier; `name?` runs only when its lane's gate holds
 #                            # each lane is a subagent run and adds to every review's spend
 # light = ["correctness", "reuse"]
 # standard = ["correctness", "spec?", "reuse", "history?"]
 # deep = ["correctness", "spec?", "reuse", "history"]
+# sprint = ["correctness", "spec?", "reuse", "history?"]
 # fix = ["correctness"]
 # [review.lanes.security]   # a new lane, or a built-in name to override any of its keys
 # brief = "find injection, authorization and secret-handling bugs the change introduces"
-# when = "always"            # always | issue_or_claude_md | history
+# when = "always"            # always | issue_or_claude_md | history | dupes
 # model = "opus"             # Claude recipe: sonnet | opus | haiku | fable
 # opencode_model = "anthropic/claude-opus-5-5"  # opencode engine: provider/model
 
@@ -81,3 +88,4 @@ tiered = true               # review depth from the issue's size label (light/st
 # scip = "index.scip"        # SCIP index(es), a path or a list: resolved references for the files they cover
 # index = ["scip-dotnet index", { run = "scip-python index tools --output tools/index.scip", out = "tools/index.scip" }]  # what `wf index` runs; out: the index an entry writes
 # env = { DOTNET_ROLL_FORWARD = "Major" }  # added to every index command
+# shared = ["src/utils.py"]                # utility files always pinned at the top of `wf map`

@@ -472,3 +472,210 @@ class ReplacesTest(unittest.TestCase):
             self.assertFalse([p for p in gh_paths if "/commits?" in p], argv)
             if "--since" in argv:
                 self.assertEqual(map_mock.call_args.args[1], ["src/fix_only.py"])
+
+    def test_sprint_tier_lanes_and_map_budget(self):
+        self.assertEqual(prep.lane_config_errors({"tiers": {"sprint": ["correctness", "spec?", "reuse"]}}), [])
+        lanes = prep.resolve_lanes({}, "sprint", {"always": True, "issue_or_claude_md": True, "history": True})
+        self.assertEqual([x["name"] for x in lanes], ["correctness", "spec", "reuse", "history"])
+
+        pr = {"title": "t", "state": "open", "body": "", "head": {"sha": "abc1234"},
+              "base": {"sha": "base000"}, "additions": 10, "deletions": 2}
+
+        def gh(path, accept=None, paginate=False, optional=False):
+            if path.endswith("/pulls/12") and not accept:
+                return pr
+            if path.endswith("/pulls/12/files?per_page=100"):
+                return [{"filename": "src/a.py", "status": "modified"}]
+            return "" if accept else []
+
+        def git(cmd, **kw):
+            if cmd[1] == "rev-parse":
+                return mock.Mock(returncode=0, stdout="abc1234\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        d = Path(tempfile.mkdtemp())
+        with mock.patch.object(prep, "_gh", side_effect=gh), \
+                mock.patch.object(prep.subprocess, "run", side_effect=git), \
+                mock.patch.object(prep, "_map", return_value=(None, "skip")) as map_mock, \
+                mock.patch.object(prep.shutil, "which", return_value=None), \
+                mock.patch("builtins.print"):
+            prep.main(["12", "--repo", "o/r", "--dir", str(d), "--tier", "sprint"])
+        self.assertEqual(map_mock.call_args.kwargs["budget"], 3000)
+
+    def test_linked_issues_returns_all_unique_in_order(self):
+        body = "Closes #10, fixes #11, resolves #10, and closes #12.\nRefs #99."
+        self.assertEqual(prep.linked_issues(body), [10, 11, 12])
+        self.assertEqual(prep.linked_issue(body), 10)
+        self.assertEqual(prep.linked_issues(None), [])
+
+    def test_multi_issue_prep_writes_issues_dir_and_per_issue_replaces(self):
+        pr = {"title": "Sprint 5", "state": "open", "body": "Closes #10\nFixes #11\n",
+              "head": {"sha": "abc1234"}, "base": {"sha": "base000"}, "additions": 20, "deletions": 5}
+        issues_data = {
+            10: {"title": "First", "body": "## Replaces\n- `src/old10.py`\n", "labels": [{"name": "effort:S"}]},
+            11: {"title": "Second", "body": "## Why\nAdd thing.\n", "labels": [{"name": "effort:M"}]},
+        }
+
+        def gh(path, accept=None, paginate=False, optional=False):
+            if path.endswith("/pulls/12") and not accept:
+                return pr
+            if path.endswith("/pulls/12/files?per_page=100"):
+                return [{"filename": "src/a.py", "status": "modified"}]
+            for n, data in issues_data.items():
+                if path.endswith(f"/issues/{n}"):
+                    return data
+            return "" if accept else []
+
+        def git(cmd, **kw):
+            if cmd[1] == "rev-parse":
+                return mock.Mock(returncode=0, stdout="abc1234\n", stderr="")
+            if cmd[1] == "ls-files" and "src/old10.py" in cmd:
+                return mock.Mock(returncode=0, stdout="src/old10.py\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        d = Path(tempfile.mkdtemp())
+        with mock.patch.object(prep, "_gh", side_effect=gh), \
+                mock.patch.object(prep.subprocess, "run", side_effect=git), \
+                mock.patch.object(prep, "_map", return_value=(None, "skip")), \
+                mock.patch.object(prep.shutil, "which", return_value=None), \
+                mock.patch("builtins.print"):
+            prep.main(["12", "--repo", "o/r", "--dir", str(d)])
+        data = json.loads((d / "prep.json").read_text())
+        self.assertIsNone(data["issue"])
+        self.assertIsNone(data["replaces_check"])
+        self.assertEqual([i["number"] for i in data["issues"]], [10, 11])
+        self.assertTrue((d / "issues" / "10.md").is_file())
+        self.assertTrue((d / "issues" / "11.md").is_file())
+        self.assertFalse((d / "issue.md").exists())
+        self.assertEqual(data["issues"][0]["replaces_check"]["still_present_files"], ["src/old10.py"])
+        self.assertIsNone(data["issues"][1]["replaces_check"])
+
+    def test_spec_lane_sharding_above_threshold(self):
+        issues = [{"number": n, "title": f"Issue {n}", "path": f"/tmp/issues/{n}.md"} for n in (10, 11, 12, 13, 14, 15)]
+        gates = {"always": True, "issue_or_claude_md": True, "history": False}
+        unsharded = prep.resolve_lanes({}, "sprint", gates, issues=issues[:5])
+        self.assertEqual([x["name"] for x in unsharded], ["correctness", "spec", "reuse"])
+        self.assertIn("issues/*.md", unsharded[1]["brief"])
+
+        prs = [{"number": 100 + n, "issues": [n], "patch": f"/tmp/prs/{100 + n}.patch"} for n in (10, 11, 12, 13, 14, 15)]
+        sharded = prep.resolve_lanes({}, "sprint", gates, issues=issues, prs=prs)
+        self.assertEqual([x["name"] for x in sharded],
+                         ["correctness", "spec-#10", "spec-#11", "spec-#12", "spec-#13", "spec-#14", "spec-#15", "reuse"])
+        self.assertIn("/tmp/issues/10.md", sharded[1]["brief"])
+        self.assertIn("/tmp/prs/110.patch", sharded[1]["brief"])
+
+    def test_range_mode_builds_local_diff_and_discovers_issues(self):
+        import subprocess
+        repo_dir = Path(tempfile.mkdtemp())
+        out_dir = Path(tempfile.mkdtemp())
+        old_cwd = Path.cwd()
+        try:
+            subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+            (repo_dir / "a.py").write_text("x = 1\n")
+            subprocess.run(["git", "add", "a.py"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir, check=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip()
+            (repo_dir / "a.py").write_text("x = 2\ny = 3\n")
+            subprocess.run(["git", "commit", "-qam", "feat: one\n\nCloses #10"], cwd=repo_dir, check=True)
+            (repo_dir / "b.py").write_text("z = 4\n")
+            subprocess.run(["git", "add", "b.py"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "feat: two\n\nFixes #11"], cwd=repo_dir, check=True)
+            head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip()
+
+            def gh(path, accept=None, paginate=False, optional=False):
+                if path.endswith("/issues/10"):
+                    return {"title": "One", "body": "Body 10", "labels": []}
+                if path.endswith("/issues/11"):
+                    return {"title": "Two", "body": "Body 11", "labels": []}
+                return []
+
+            os.chdir(repo_dir)
+            with mock.patch.object(prep, "_gh", side_effect=gh), \
+                    mock.patch.object(prep, "_map", return_value=(None, "skip")), \
+                    mock.patch.object(prep.shutil, "which", return_value=None), \
+                    mock.patch("builtins.print"):
+                prep.main(["--range", f"{base_sha}..{head_sha}", "--repo", "o/r", "--dir", str(out_dir)])
+            data = json.loads((out_dir / "prep.json").read_text())
+            self.assertEqual(data["mode"], "range")
+            self.assertEqual(data["tier"], "sprint")
+            self.assertEqual([i["number"] for i in data["issues"]], [10, 11])
+            self.assertEqual(data["changed_files"], ["a.py", "b.py"])
+            self.assertIn("b.py", (out_dir / "diff.patch").read_text())
+        finally:
+            os.chdir(old_cwd)
+
+    def test_prs_manifest_populates_prs_and_copies_patches(self):
+        d = Path(tempfile.mkdtemp())
+        src_patch = d / "src-101.patch"
+        src_patch.write_text("diff --git a/a.py b/a.py\n+1\n")
+        manifest = d / "prs.json"
+        manifest.write_text(json.dumps([
+            {"number": 101, "title": "PR 101", "head": "h1", "base": "main", "issue": 10,
+             "files": ["a.py"], "patch": str(src_patch)},
+            {"number": 102, "title": "PR 102", "head": "h2", "base": "main", "issue": 11,
+             "files": ["b.py"], "patch_text": "diff --git a/b.py b/b.py\n+2\n"},
+        ]))
+        out = d / "out"
+        out.mkdir()
+        prs = prep._prepare_prs(manifest, out)
+        self.assertEqual([p["number"] for p in prs], [101, 102])
+        self.assertEqual(Path(prs[0]["patch"]).read_text(), "diff --git a/a.py b/a.py\n+1\n")
+        self.assertEqual(Path(prs[1]["patch"]).read_text(), "diff --git a/b.py b/b.py\n+2\n")
+
+    def test_range_since_comments_issue_populates_review_comments(self):
+        import subprocess
+        repo_dir = Path(tempfile.mkdtemp())
+        out_dir = Path(tempfile.mkdtemp())
+        old_cwd = Path.cwd()
+        try:
+            subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+            (repo_dir / "a.py").write_text("x = 1\n")
+            subprocess.run(["git", "add", "a.py"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir, check=True)
+            s0 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip()
+            (repo_dir / "a.py").write_text("x = 2\n")
+            subprocess.run(["git", "commit", "-qam", "one"], cwd=repo_dir, check=True)
+            s1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip()
+            (repo_dir / "a.py").write_text("x = 3\n")
+            subprocess.run(["git", "commit", "-qam", "two"], cwd=repo_dir, check=True)
+            s2 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip()
+
+            def gh(path, accept=None, paginate=False, optional=False):
+                if path.endswith("/issues/50/comments?per_page=100"):
+                    return [{"user": {"login": "arch"}, "body": "Declined finding #1: intended."}]
+                return []
+
+            os.chdir(repo_dir)
+            with mock.patch.object(prep, "_gh", side_effect=gh), \
+                    mock.patch.object(prep, "_map", return_value=(None, "skip")), \
+                    mock.patch.object(prep.shutil, "which", return_value=None), \
+                    mock.patch("builtins.print"):
+                prep.main(["--range", f"{s0}..{s2}", "--since", s1, "--comments-issue", "50",
+                           "--repo", "o/r", "--dir", str(out_dir)])
+            self.assertIn("Declined finding #1: intended.", (out_dir / "review-comments.md").read_text())
+        finally:
+            os.chdir(old_cwd)
+
+    def test_dupes_gate_and_dupes_check_in_prep(self):
+        cfg = {"lanes": {"reuse": {"when": "dupes"}}, "tiers": {"light": ["correctness", "reuse?"]}}
+        self.assertEqual([x["name"] for x in prep.resolve_lanes(
+            cfg, "light", {"always": True, "dupes": False})], ["correctness"])
+        self.assertEqual([x["name"] for x in prep.resolve_lanes(
+            cfg, "light", {"always": True, "dupes": True})], ["correctness", "reuse"])
+
+        out = Path(tempfile.mkdtemp())
+        cand = {"new": {"name": "foo", "file": "src/b.py", "line": 10},
+                "existing": {"name": "foo", "file": "src/a.py", "line": 5},
+                "reason": "exact-name", "score": 1.0, "cross_new": False}
+        with mock.patch.object(prep.shutil, "which", return_value="/usr/bin/wf"), \
+                mock.patch.object(prep.subprocess, "run", side_effect=[
+                    mock.Mock(returncode=0, stdout="abc1234\n", stderr=""),
+                    mock.Mock(returncode=0, stdout=json.dumps(cand) + "\n", stderr=""),
+                ]):
+            res, skipped = prep._dupes("base000", "abc1234", ["src/b.py"])
+        self.assertIsNone(skipped)
+        self.assertEqual(res, {"count": 1, "candidates": [cand]})

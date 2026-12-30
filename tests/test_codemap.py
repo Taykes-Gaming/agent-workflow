@@ -666,3 +666,15 @@ class IndexCommandTest(unittest.TestCase):
                 }]
         per_file = codemap.extract(["src/board.py"], ["python"], RangeRunner())
         self.assertEqual(per_file["src/board.py"]["defs"][0]["end_line"], 3)
+
+    def test_code_map_pins_shared_files_even_when_unreferenced_by_seed(self):
+        g = codemap.Graph(
+            defs=[{"name": "Board", "kind": "class", "file": "src/board.py", "line": 10, "sig": "class Board:"},
+                  {"name": "helper_util", "kind": "def", "file": "src/utils.py", "line": 5, "sig": "def helper_util():"}],
+            files=["src/board.py", "src/utils.py"], edges={}, source="ast-grep",
+        )
+        body, info = codemap.code_map(g, terms=["Board"], budget=500, shared=["src/utils.py"])
+        self.assertEqual(info["count"], 2)
+        self.assertIn("src/utils.py", body)
+        self.assertIn("helper_util", body)
+        self.assertIn("Board", body)
