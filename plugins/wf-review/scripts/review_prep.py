@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""review_prep.py <pr> [--repo owner/name] [--dir DIR] [--force] [--since SHA] [--previous FILE] [--api rest|graphql]
-                 [--config PATH] [--tier light|standard|deep]
+"""review_prep.py [<pr>] [--range BASE..HEAD] [--issues N,N] [--prs FILE] [--mode pr|range|batch]
+                 [--repo owner/name] [--dir DIR] [--force] [--since SHA] [--previous FILE]
+                 [--api rest|graphql] [--config PATH] [--tier light|standard|deep|sprint]
 
 Everything a wf-review needs before any agent runs, gathered over `gh api`
 REST (no GraphQL: its budget is shared). Writes DIR/prep.json and
@@ -32,6 +33,7 @@ else --tier, else (with [review] tiered = true) the linked issue's size label or
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -56,16 +58,19 @@ _REPLACES = re.compile(r"\breplac(?:e|es|ed|ing)\b|\bport(?:ed|s)?\s+from\b|\bsu
 # Review depth. wf review loads this file for these and lane_config_errors, so the rules live here once.
 SIZE_TIERS = {"XS": "light", "S": "light", "M": "standard", "L": "deep", "XL": "deep"}
 DIFF_TIERS = ((150, "light"), (800, "standard"))  # changed lines → tier, for a PR with no sized issue
-TIER_NAMES = ("light", "standard", "deep", "fix")
+TIER_NAMES = ("light", "standard", "deep", "sprint", "fix")
+DEFAULT_MAP_BUDGET = 1500
+SPRINT_MAP_BUDGET = 3000
 # The lanes each tier runs, in order; [review.tiers] replaces a tier's list. `name?` runs only when the lane's
 # `when` gate holds, a bare `name` always.
 DEFAULT_TIERS = {
     "light": ["correctness", "reuse"],
     "standard": ["correctness", "spec?", "reuse", "history?"],
     "deep": ["correctness", "spec?", "reuse", "history"],
+    "sprint": ["correctness", "spec?", "reuse", "history?"],
     "fix": ["correctness"],
 }
-WHENS = ("always", "issue_or_claude_md", "history")
+WHENS = ("always", "issue_or_claude_md", "history", "dupes")
 LANE_MODELS = ("sonnet", "opus", "haiku", "fable")  # the Claude recipe's Agent models
 LANE_KEYS = ("brief", "when", "model", "opencode_model")
 BUILTIN_LANES = {
@@ -83,9 +88,20 @@ BUILTIN_LANES = {
 }
 
 
+def linked_issues(body):
+    """All unique issue numbers matched by _LINK in order of appearance."""
+    seen, out = set(), []
+    for m in _LINK.finditer(body or ""):
+        n = int(m.group(1))
+        if n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
+
+
 def linked_issue(body):
-    m = _LINK.search(body or "")
-    return int(m.group(1)) if m else None
+    nums = linked_issues(body)
+    return nums[0] if nums else None
 
 
 def claude_md_paths(tree_paths, changed_files):
@@ -272,7 +288,7 @@ def _repo_from_git(host="github.com"):
 _CODE = (".py", ".cs", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".go")  # what `wf map` extracts
 
 
-def _map(out, changed, head, budget=1500):
+def _map(out, changed, head, budget=DEFAULT_MAP_BUDGET):
     """`wf map` around the changed code files, written to DIR/map.md; None (with the reason in prep.json
     `map_skipped`) when wf is not installed, nothing changed is code, the checkout is not at the PR head
     (the map's lines would belong to another commit), or the map fails or takes over two minutes."""
@@ -293,6 +309,37 @@ def _map(out, changed, head, budget=1500):
         return None, f"wf map failed: {proc.stderr.strip()[:200]}"
     (out / "map.md").write_text(proc.stdout)
     return str(out / "map.md"), None
+
+
+def _dupes(base, head, changed):
+    """`wf dupes` over base..head, returning ({"count": N, "candidates": [...]}, None) or (None, reason)."""
+    files = [f for f in changed if f.endswith(_CODE)]
+    if not shutil.which("wf"):
+        return None, "wf is not installed"
+    if not files:
+        return None, "no changed code files"
+    local = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if local != head:
+        return None, f"checkout is at {local[:7] or 'unknown'}, PR head is {head[:7]}"
+    try:
+        proc = subprocess.run(["wf", "dupes", "--range", f"{base}..{head}", "--json"],
+                              capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return None, "wf dupes took over 60 s"
+    if proc.returncode != 0:
+        return None, f"wf dupes failed: {proc.stderr.strip()[:200]}"
+    candidates = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if "new" in obj and "existing" in obj:
+            candidates.append(obj)
+    return {"count": len(candidates), "candidates": candidates}, None
 
 
 def _lint(changed_py, head):
@@ -481,12 +528,140 @@ def _probe_history(repo, base, files):
     return []
 
 
-def resolve_lanes(review, tier, gates):
+def _parse_range(spec):
+    """Split BASE..HEAD or BASE...HEAD into (base_ref, head_ref, sep)."""
+    if "..." in spec:
+        base_ref, head_ref = spec.split("...", 1)
+        sep = "..."
+    elif ".." in spec:
+        base_ref, head_ref = spec.split("..", 1)
+        sep = ".."
+    else:
+        sys.exit("review_prep: --range must be BASE..HEAD or BASE...HEAD")
+    if not base_ref or not head_ref:
+        sys.exit("review_prep: --range must be BASE..HEAD or BASE...HEAD")
+    return base_ref, head_ref, sep
+
+
+def _range_diff(base_ref, head_ref, sep=".."):
+    """Local diff, file list, and line counts for base_ref..head_ref (or base_ref...head_ref)."""
+    base_proc = subprocess.run(["git", "rev-parse", base_ref], capture_output=True, text=True)
+    if base_proc.returncode != 0:
+        sys.exit(f"review_prep: cannot resolve range base {base_ref}: {base_proc.stderr.strip()}")
+    head_proc = subprocess.run(["git", "rev-parse", head_ref], capture_output=True, text=True)
+    if head_proc.returncode != 0:
+        sys.exit(f"review_prep: cannot resolve range head {head_ref}: {head_proc.stderr.strip()}")
+    base, head = base_proc.stdout.strip(), head_proc.stdout.strip()
+    range_expr = f"{base}{sep}{head}"
+    diff = subprocess.run(["git", "diff", range_expr], capture_output=True, text=True, check=True).stdout
+    ns = subprocess.run(["git", "diff", "--name-status", range_expr], capture_output=True, text=True, check=True).stdout
+    files = []
+    for line in ns.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        code = parts[0]
+        if code.startswith("R") and len(parts) >= 3:
+            files.append({"filename": parts[2], "status": "renamed", "previous_filename": parts[1]})
+        elif code == "A" and len(parts) >= 2:
+            files.append({"filename": parts[1], "status": "added"})
+        elif code == "D" and len(parts) >= 2:
+            files.append({"filename": parts[1], "status": "removed"})
+        elif len(parts) >= 2:
+            files.append({"filename": parts[1], "status": "modified"})
+    numstat = subprocess.run(["git", "diff", "--numstat", range_expr], capture_output=True, text=True, check=True).stdout
+    additions = deletions = 0
+    for line in numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[0] != "-" and parts[1] != "-":
+            additions += int(parts[0])
+            deletions += int(parts[1])
+    return base, head, diff, files, additions, deletions
+
+
+def _discover_issues_from_range(base, head):
+    """Discover linked issue numbers from commit messages in base..head."""
+    log = subprocess.run(["git", "log", "--reverse", "--format=%B", f"{base}..{head}"], capture_output=True, text=True)
+    if log.returncode != 0:
+        return []
+    return linked_issues(log.stdout)
+
+
+def _prepare_issues(repo, issue_nums, out, head, deletions):
+    """Fetch each issue (in parallel when >1), write issues/<n>.md, and compute per-issue replaces_check."""
+    unique = list(dict.fromkeys(issue_nums))
+    if not unique:
+        return []
+    if len(unique) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(unique))) as pool:
+            fetched = dict(zip(unique, pool.map(lambda n: _gh(f"/repos/{repo}/issues/{n}", optional=True), unique)))
+    else:
+        fetched = {unique[0]: _gh(f"/repos/{repo}/issues/{unique[0]}", optional=True)}
+    issues = []
+    for n in unique:
+        issue = fetched.get(n)
+        if not issue:
+            continue
+        body = issue.get("body") or ""
+        issues_dir = out / "issues"
+        issues_dir.mkdir(parents=True, exist_ok=True)
+        path = issues_dir / f"{n}.md"
+        path.write_text(f"# #{n} {issue['title']}\n\n{body}\n")
+        rc = check_replaces(parse_replaces(body), head, deletions)
+        issues.append({
+            "number": n,
+            "title": issue["title"],
+            "path": str(path),
+            "labels": [x.get("name", "") for x in issue.get("labels") or []],
+            "replaces_check": rc,
+            "_body": body,
+        })
+    return issues
+
+
+def _prepare_prs(prs_path, out):
+    """Read PR manifest JSON and copy/write per-PR patches into prs/<n>.patch."""
+    try:
+        raw = json.loads(Path(prs_path).read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        sys.exit(f"review_prep: cannot read --prs {prs_path}: {e}")
+    if not isinstance(raw, list):
+        sys.exit(f"review_prep: --prs {prs_path} must contain a JSON list")
+    prs_dir = out / "prs"
+    prs_dir.mkdir(parents=True, exist_ok=True)
+    out_prs = []
+    for entry in raw:
+        n = entry["number"]
+        patch_dest = None
+        src_patch = entry.get("patch")
+        if src_patch and Path(src_patch).is_file():
+            patch_dest = prs_dir / f"{n}.patch"
+            shutil.copyfile(src_patch, patch_dest)
+        elif entry.get("patch_text") is not None:
+            patch_dest = prs_dir / f"{n}.patch"
+            patch_dest.write_text(entry["patch_text"])
+        issues = entry.get("issues") or ([entry["issue"]] if entry.get("issue") else [])
+        out_prs.append({
+            "number": n,
+            "title": entry.get("title", ""),
+            "head": entry.get("head"),
+            "base": entry.get("base"),
+            "issue": entry.get("issue"),
+            "issues": issues,
+            "files": entry.get("files") or [],
+            "patch": str(patch_dest) if patch_dest else None,
+        })
+    return out_prs
+
+
+def resolve_lanes(review, tier, gates, issues=None, prs=None):
     """The lanes a tier runs, in its list's order: a `name?` entry only when `gates[<the lane's when>]` holds; each
     lane its built-in keys overridden by [review.lanes.<name>]; models unset are None. When `gates.get('replaces')`
-    holds on an un-overridden `light` tier, `spec` is inserted after `correctness`."""
+    holds on an un-overridden `light` tier, `spec` is inserted after `correctness`. When `spec` runs with more than
+    `spec_shard_above` issues, it shards into `spec-#<n>` per issue (scoped to `prs/<p>.patch` when available)."""
     lanes = review.get("lanes") or {}
     tiers = review.get("tiers") or {}
+    shard_above = review.get("spec_shard_above", 5)
     out = []
     for entry in tiers.get(tier, DEFAULT_TIERS[tier]):
         name = _lane_name(entry)
@@ -494,8 +669,34 @@ def resolve_lanes(review, tier, gates):
                 **lanes.get(name, {})}
         if entry.endswith("?") and not gates[lane["when"]]:
             continue
-        out.append({"name": name, "brief": lane["brief"], "model": lane["model"],
-                    "opencode_model": lane["opencode_model"]})
+        if name == "spec" and issues and len(issues) > shard_above:
+            for iss in issues:
+                patches = [p["patch"] for p in (prs or [])
+                           if p.get("patch") and (iss["number"] in (p.get("issues") or []) or iss["number"] == p.get("issue"))]
+                scope_hint = f", its patch `{', '.join(patches)}`" if patches else ""
+                out.append({
+                    "name": f"spec-#{iss['number']}",
+                    "brief": (f"read `{iss['path']}` (issue #{iss['number']}: {iss['title']}){scope_hint} and the "
+                              "CLAUDE.md files listed in prep; find places where the change contradicts this issue's "
+                              "design, numbers or constraints, misses requirements or `## Replaces` items (see this "
+                              "issue's `replaces_check` in prep.json), or breaks an explicit CLAUDE.md rule (quote the "
+                              "rule)."),
+                    "model": lane["model"],
+                    "opencode_model": lane["opencode_model"],
+                })
+        elif name == "spec" and issues and len(issues) > 1 and "brief" not in lanes.get("spec", {}):
+            out.append({
+                "name": name,
+                "brief": ("read all `issues/*.md` files listed in `prep.json` (`issues`) and the CLAUDE.md files "
+                          "listed in prep; find places where the change contradicts any issue's design, numbers or "
+                          "constraints, misses requirements or `## Replaces` items (see each issue's `replaces_check` "
+                          "in prep.json), or breaks an explicit CLAUDE.md rule (quote the rule)."),
+                "model": lane["model"],
+                "opencode_model": lane["opencode_model"],
+            })
+        else:
+            out.append({"name": name, "brief": lane["brief"], "model": lane["model"],
+                        "opencode_model": lane["opencode_model"]})
     if gates.get("replaces") and tier == "light" and "light" not in tiers and not any(x["name"] == "spec" for x in out):
         spec_lane = {"when": "always", "model": None, "opencode_model": None, **BUILTIN_LANES["spec"],
                      **lanes.get("spec", {})}
@@ -507,16 +708,23 @@ def resolve_lanes(review, tier, gates):
 
 def main(argv):
     p = argparse.ArgumentParser(prog="review_prep.py")
-    p.add_argument("pr", type=int)
+    p.add_argument("pr", nargs="?", type=int)
+    p.add_argument("--range", dest="commit_range", metavar="BASE..HEAD")
+    p.add_argument("--issues", help="comma-separated issue numbers")
+    p.add_argument("--prs", help="JSON manifest of PRs in batch mode")
+    p.add_argument("--mode", choices=("pr", "range", "batch"))
     p.add_argument("--repo")
     p.add_argument("--dir")
     p.add_argument("--force", action="store_true")
     p.add_argument("--since")
     p.add_argument("--previous")
+    p.add_argument("--comments-issue", type=int, help="issue number whose comments answer a range/batch fix round")
     p.add_argument("--api", choices=("rest", "graphql"))
     p.add_argument("--config")
-    p.add_argument("--tier", choices=TIER_NAMES[:3])
+    p.add_argument("--tier", choices=tuple(t for t in TIER_NAMES if t != "fix"))
     a = p.parse_args(argv)
+    if a.pr is None and not a.commit_range:
+        sys.exit("review_prep: pass a PR number or --range BASE..HEAD")
     loaded = _load_config(a.config)
     path, config = loaded
     review = config.get("review", {})
@@ -525,79 +733,138 @@ def main(argv):
     errors = lane_config_errors(review)
     if errors:
         sys.exit("\n".join(f"review_prep: {path}: {e}" for e in errors))
-    n, out_dir = a.pr, a.dir
+    mode = a.mode or ("batch" if a.prs else "range" if a.commit_range else "pr")
+    explicit_issues = []
+    if a.issues:
+        try:
+            explicit_issues = [int(x.strip()) for x in a.issues.split(",") if x.strip()]
+        except ValueError:
+            sys.exit(f"review_prep: --issues must be comma-separated integers, not {a.issues!r}")
+    out_dir = a.dir
     board = config.get("board") if isinstance(config.get("board"), dict) else {}
     host = board.get("host") or os.environ.get("GH_HOST") or "github.com"
     global _GH_HOST
     _GH_HOST = host if host != "github.com" else None
     repo = a.repo or _repo_from_git(host)
-    out = Path(out_dir or Path(tempfile.gettempdir()) / "wf-review" / f"{repo.replace('/', '-')}-{n}")
-    out.mkdir(parents=True, exist_ok=True)
+    api = api_mode(a.api, loaded)
 
-    pr = _gh(f"/repos/{repo}/pulls/{n}")
-    comments = _gh(f"/repos/{repo}/issues/{n}/comments?per_page=100", paginate=True)
-    stop = stop_reason(pr, comments)
-    force = a.force or (bool(a.since) and stop == "already reviewed")
-    prep = {"repo": repo, "pr": n, "title": pr["title"], "stop": None if force else stop,
-            "stop_overridden": stop if force else None, "dir": str(out), "api": api_mode(a.api, loaded)}
-    if prep["stop"]:
-        (out / "prep.json").write_text(json.dumps(prep, indent=2))
-        print(out / "prep.json")
-        return
+    if a.commit_range:
+        base, head, raw_diff, files, additions, deletions = _range_diff(*_parse_range(a.commit_range))
+        out = Path(out_dir or Path(tempfile.gettempdir()) / "wf-review" / f"{repo.replace('/', '-')}-{mode}-{head[:7]}")
+        out.mkdir(parents=True, exist_ok=True)
+        prs_list = _prepare_prs(a.prs, out) if a.prs else []
+        changed = [f["filename"] for f in files]
+        diff, omitted = split_diff(raw_diff)
+        since = None
+        if a.since:
+            (out / "pr.patch").write_text(diff)
+            delta, delta_files = _since_diff(a.since, head)
+            diff, omitted = split_diff(delta)
+            since = {"sha": a.since, "files": delta_files, "pr_diff": str(out / "pr.patch")}
+            if a.previous:
+                shutil.copyfile(a.previous, out / "previous-review.md")
+                since["previous_review"] = str(out / "previous-review.md")
+            if a.comments_issue:
+                ic = _gh(f"/repos/{repo}/issues/{a.comments_issue}/comments?per_page=100", paginate=True) or []
+                rendered = "\n".join(
+                    f"## Comment by {(c.get('user') or {}).get('login', '?')}\n\n{c['body'].strip()}\n"
+                    for c in ic if (c.get("body") or "").strip()
+                )
+                (out / "review-comments.md").write_text(rendered or "none\n")
+            else:
+                (out / "review-comments.md").write_text("none\n")
+            since["review_comments"] = str(out / "review-comments.md")
+        (out / "diff.patch").write_text(diff)
+        issue_nums = []
+        for x in [*explicit_issues, *(p["issue"] for p in prs_list if p.get("issue"))]:
+            if x not in issue_nums:
+                issue_nums.append(x)
+        if not issue_nums:
+            issue_nums = _discover_issues_from_range(base, head)
+        title = f"{mode.title()} review ({base[:7]}..{head[:7]})"
+        prep = {"repo": repo, "pr": None, "mode": mode, "title": title, "stop": None, "stop_overridden": None,
+                "dir": str(out), "api": api}
+        tier_override = a.tier or ("sprint" if mode in ("range", "batch") else None)
+    else:
+        n = a.pr
+        out = Path(out_dir or Path(tempfile.gettempdir()) / "wf-review" / f"{repo.replace('/', '-')}-{n}")
+        out.mkdir(parents=True, exist_ok=True)
+        pr = _gh(f"/repos/{repo}/pulls/{n}")
+        comments = _gh(f"/repos/{repo}/issues/{n}/comments?per_page=100", paginate=True)
+        stop = stop_reason(pr, comments)
+        force = a.force or (bool(a.since) and stop == "already reviewed")
+        prep = {"repo": repo, "pr": n, "mode": mode, "title": pr["title"], "stop": None if force else stop,
+                "stop_overridden": stop if force else None, "dir": str(out), "api": api}
+        if prep["stop"]:
+            (out / "prep.json").write_text(json.dumps(prep, indent=2))
+            print(out / "prep.json")
+            return
+        prs_list = _prepare_prs(a.prs, out) if a.prs else []
+        files = _gh(f"/repos/{repo}/pulls/{n}/files?per_page=100", paginate=True)
+        changed = [f["filename"] for f in files]
+        diff, omitted = split_diff(_gh(f"/repos/{repo}/pulls/{n}", accept="application/vnd.github.diff"))
+        base, head = pr["base"]["sha"], pr["head"]["sha"]
+        additions, deletions = pr.get("additions") or 0, pr.get("deletions") or 0
+        since = None
+        if a.since:
+            (out / "pr.patch").write_text(diff)
+            delta, delta_files = _since_diff(a.since, head)
+            diff, omitted = split_diff(delta)
+            since = {"sha": a.since, "files": delta_files, "pr_diff": str(out / "pr.patch")}
+            if a.previous:
+                shutil.copyfile(a.previous, out / "previous-review.md")
+                since["previous_review"] = str(out / "previous-review.md")
+            (out / "review-comments.md").write_text(review_comments(
+                _gh(f"/repos/{repo}/pulls/{n}/reviews?per_page=100", paginate=True),
+                _gh(f"/repos/{repo}/pulls/{n}/comments?per_page=100", paginate=True), comments))
+            since["review_comments"] = str(out / "review-comments.md")
+        (out / "diff.patch").write_text(diff)
+        issue_nums = explicit_issues or linked_issues(pr.get("body"))
+        tier_override = a.tier
 
-    files = _gh(f"/repos/{repo}/pulls/{n}/files?per_page=100", paginate=True)
-    changed = [f["filename"] for f in files]
-    diff, omitted = split_diff(_gh(f"/repos/{repo}/pulls/{n}", accept="application/vnd.github.diff"))
-    since = None
-    if a.since:
-        (out / "pr.patch").write_text(diff)
-        delta, delta_files = _since_diff(a.since, pr["head"]["sha"])
-        diff, omitted = split_diff(delta)
-        since = {"sha": a.since, "files": delta_files, "pr_diff": str(out / "pr.patch")}
-        if a.previous:
-            shutil.copyfile(a.previous, out / "previous-review.md")
-            since["previous_review"] = str(out / "previous-review.md")
-        (out / "review-comments.md").write_text(review_comments(
-            _gh(f"/repos/{repo}/pulls/{n}/reviews?per_page=100", paginate=True),
-            _gh(f"/repos/{repo}/pulls/{n}/comments?per_page=100", paginate=True), comments))
-        since["review_comments"] = str(out / "review-comments.md")
-    (out / "diff.patch").write_text(diff)
+    raw_issues = _prepare_issues(repo, issue_nums, out, head, deletions)
+    issue_bodies = [i.pop("_body") for i in raw_issues]
+    all_issue_labels = [lbl for i in raw_issues for lbl in i.get("labels", [])]
+    single_issue = None
+    single_replaces = None
+    if len(raw_issues) == 1:
+        first = raw_issues[0]
+        (out / "issue.md").write_text(Path(first["path"]).read_text())
+        single_issue = {"number": first["number"], "title": first["title"], "path": str(out / "issue.md")}
+        single_replaces = first["replaces_check"]
 
-    issue_n = linked_issue(pr.get("body"))
-    issue = _gh(f"/repos/{repo}/issues/{issue_n}", optional=True) if issue_n else None
-    if issue:
-        (out / "issue.md").write_text(f"# #{issue_n} {issue['title']}\n\n{issue.get('body') or ''}\n")
-
-    tree_paths, tree_truncated = _claude_md_tree(repo, pr["head"]["sha"])
-    base = pr["base"]["sha"]
-    issue_body = issue.get("body") if issue else ""
+    tree_paths, tree_truncated = _claude_md_tree(repo, head)
     labels_cfg = config.get("labels")
     size_prefix = labels_cfg.get("size_prefix", "effort:") if isinstance(labels_cfg, dict) else "effort:"
-    tier = resolve_tier(a.tier, a.since, review, size_prefix,
-                        [x.get("name", "") for x in (issue or {}).get("labels") or []],
-                        (pr.get("additions") or 0) + (pr.get("deletions") or 0))
+    tier = resolve_tier(tier_override, a.since, review, size_prefix, all_issue_labels, additions + deletions)
+    has_replaces_kw = any(history_lane([], b) for b in issue_bodies)
     with_history = (
         _probe_history(repo, base, files)
-        if not since and needs_history_probe(review, tier) and not history_lane([], issue_body)
+        if not since and needs_history_probe(review, tier) and not has_replaces_kw
         else []
     )
 
     scope_files = since["files"] if since else changed
-    map_path, map_skipped = _map(out, scope_files, pr["head"]["sha"])
+    map_budget = SPRINT_MAP_BUDGET if tier == "sprint" else DEFAULT_MAP_BUDGET
+    map_path, map_skipped = _map(out, scope_files, head, budget=map_budget)
+    dupes_check, dupes_skipped = _dupes(base, head, scope_files)
     claude_md = claude_md_paths(tree_paths, changed)
-    replaces_items = parse_replaces(issue_body)
-    replaces_check = check_replaces(replaces_items, pr["head"]["sha"], pr.get("deletions") or 0)
-    history = not since and history_lane(with_history, issue_body)
+    history = not since and (bool(with_history) or has_replaces_kw)
+    replaces_flag = any(replaces_flagged(i["replaces_check"]) for i in raw_issues)
     prep.update({
         "base": base,
-        "head": pr["head"]["sha"],
-        "additions": pr["additions"],
-        "deletions": pr["deletions"],
+        "head": head,
+        "additions": additions,
+        "deletions": deletions,
         "changed_files": changed,
         "diff": str(out / "diff.patch"),
         "omitted_from_diff": omitted,
-        "issue": {"number": issue_n, "title": issue["title"], "path": str(out / "issue.md")} if issue else None,
-        "replaces_check": replaces_check,
+        "issue": single_issue,
+        "issues": raw_issues,
+        "prs": prs_list,
+        "replaces_check": single_replaces,
+        "dupes_check": dupes_check,
+        "dupes_skipped": dupes_skipped,
         "claude_md": claude_md,
         "claude_md_incomplete": tree_truncated,
         "files_with_history": with_history,
@@ -606,10 +873,12 @@ def main(argv):
         "tools": {"ast_grep": bool(shutil.which("ast-grep"))},
         "map": map_path,
         "map_skipped": map_skipped,
-        "lint": _lint([f for f in scope_files if f.endswith(".py") and os.path.exists(f)], pr["head"]["sha"]),
+        "lint": _lint([f for f in scope_files if f.endswith(".py") and os.path.exists(f)], head),
         "tier": tier,
-        "lanes": resolve_lanes(review, tier, {"always": True, "issue_or_claude_md": bool(issue or claude_md),
-                                              "history": history, "replaces": replaces_flagged(replaces_check)}),
+        "lanes": resolve_lanes(review, tier, {"always": True, "issue_or_claude_md": bool(raw_issues or claude_md),
+                                              "history": history, "replaces": replaces_flag,
+                                              "dupes": dupes_check is None or dupes_check["count"] > 0},
+                               issues=raw_issues, prs=prs_list),
     })
     (out / "prep.json").write_text(json.dumps(prep, indent=2))
     print(out / "prep.json")

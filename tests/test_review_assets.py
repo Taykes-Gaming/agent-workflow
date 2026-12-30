@@ -16,6 +16,17 @@ class ReviewAssetsTest(unittest.TestCase):
         for a, b in PAIRS:
             self.assertEqual((ROOT / a).read_bytes(), (ROOT / b).read_bytes(), f"{a} and {b} differ")
 
+    def test_prompts_cover_multi_issue_and_pr_attribution(self):
+        for rel in (
+            "plugins/wf-review/commands/review.md",
+            "plugins/wf-review/agents/review-lane.md",
+            "src/wf/review_assets/opencode-review.md",
+        ):
+            text = (ROOT / rel).read_text()
+            self.assertIn("issues", text, rel)
+            self.assertIn("dupes_check", text, rel)
+            self.assertTrue("[PR #" in text or "- pr:" in text, rel)
+
 
 if __name__ == "__main__":
     unittest.main()

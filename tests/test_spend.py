@@ -264,6 +264,26 @@ class SpendTest(Repo):
         self.assertEqual(main(["usage", "a1", "--sessions"])[0], 2)
         self.assertEqual(main(["usage", "a1", "--since", "2026-10-20"])[0], 2)
 
+    def test_sums_sprint_review_entries_in_window_into_review_ktokens(self):
+        p = ledger.path(self.common, "dev")
+        extra = [
+            {"kind": "review", "at": "2026-10-19T23:59:59+00:00", "target": "sprint-old", "tokens": 500_000},
+            {"kind": "review", "at": "not-a-date", "target": "sprint-bad", "tokens": 999_000},
+            {"kind": "review", "at": "2026-10-20T12:00:00+00:00", "target": "sprint-3", "tokens": 120_000},
+            {"kind": "review", "at": "2026-10-20T18:00:00+00:00", "target": "sprint-3", "tokens": 30_400},
+        ]
+        with open(p, "a", encoding="utf-8") as f:
+            for e in extra:
+                f.write(json.dumps(e) + "\n")
+        gh = spend_fields(FakeGh())
+        gh.extra[("GET", "/repos/acme/web/issues/50")] = (200, self.RECORD)
+        code, out, err = run(["spend", "web#50"], gh, fields=SPEND_FIELDS)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("review 150k (2 run(s))", out)
+        self.assertEqual(gh.writes()[1:], [("PATCH", f"{P}/items/9901", {"fields": [
+            {"id": field_id(gh, n), "value": v} for n, v in (
+                ("Agent kTokens", 3), ("Cache kTokens", 15), ("Turns", 3), ("Review kTokens", 150))]})])
+
 
 class ReportRowsTest(unittest.TestCase):
     def test_orchestrator_row_and_spend_columns(self):

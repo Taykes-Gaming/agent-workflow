@@ -705,7 +705,7 @@ def render(g, order, budget):
     return layout(lo), lo
 
 
-def code_map(g, terms=(), text="", budget=2000, common=COMMON_SHARE):
+def code_map(g, terms=(), text="", budget=2000, common=COMMON_SHARE, shared=()):
     """Rank the graph around the seed and render it; returns (text, {count, tokens, unmatched, seeded, seeds,
     mode, confidence, tiers, …})."""
     personal, unmatched, tiers = seeds(g, terms, text, common)
@@ -713,6 +713,11 @@ def code_map(g, terms=(), text="", budget=2000, common=COMMON_SHARE):
     rank = pagerank(g, personal or None)
     order = sorted(range(len(g.defs)), key=lambda i: (-rank[i], g.defs[i]["file"], g.defs[i]["line"]))
     order = [i for i in order if rank[i] > 0] if personal else order
+    if shared:
+        pinned = [i for f in shared for i in g.by_file.get(f, [])]
+        if pinned:
+            pin_set = set(pinned)
+            order = pinned + [i for i in order if i not in pin_set]
     body, count = render(g, order, budget)
     return body, {"count": count, "tokens": tokens(body), "unmatched": unmatched, "seeded": bool(personal),
                   "seeds": sum(tiers[k] for k in ("term", "code", "ident", "word")), "mode": mode,

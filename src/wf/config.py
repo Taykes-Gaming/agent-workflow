@@ -22,10 +22,12 @@ OPTIONAL_FIELDS = ("turns", "cache_ktokens", "review_ktokens", "deploy", "releas
 LEVELS = ("low", "medium", "high", "xhigh", "max")  # wf review --level
 APIS = ("rest", "graphql")  # the top-level `api`
 ENGINES = ("claude", "opencode")  # wf review --engine
+CADENCES = ("pr", "sprint")  # [review].cadence
+BATCH_POSTS = ("consolidated", "per-pr")  # [review].batch_post
 TIER_OVERRIDE_KEYS = ("engine", "model", "level", "budget_usd", "opencode_model", "lane_model", "skip")
 OPENCODE_KEYS = ("model", "variant", "base", "contract", "steps")  # [opencode], for wf dispatch
 GATE_KEYS = ("steps", "when", "base")  # [gate], for wf gate
-MAP_KEYS = ("budget", "scip", "index", "languages", "base", "env", "common")  # [map], for wf map / wf index
+MAP_KEYS = ("budget", "scip", "index", "languages", "base", "env", "common", "shared")  # [map], for wf map / wf index / wf dupes
 WAIT_KEYS = ("until", "fail", "timeout", "run", "file", "context")  # a [wait.<name>] preset, for wf wait
 STEP_KEYS = ("run", "name", "xml")  # a [gate] step written as a table
 ASSETS = Path(__file__).resolve().parent / "review_assets"  # wf-review's prompts and prep script, shipped with wf
@@ -175,12 +177,12 @@ def load(path=None):
         raise WfError(f"{path}: [review] must be a table")
     review = dict(raw.get("review") or {})
     unknown = set(review) - {"level", "model", "budget_usd", "engine", "opencode_model", "lane_model", "tiered",
-                             "skip_doc_only", "tier", "lanes", "tiers"}
+                             "skip_doc_only", "cadence", "batch_post", "spec_shard_above", "tier", "lanes", "tiers"}
     if unknown:
         raise WfError(f"{path}: unknown [review] keys: {', '.join(sorted(unknown))}")
     if "budget_usd" in review and not _number(review["budget_usd"], above=0):
         raise WfError(f"{path}: [review].budget_usd must be a positive number")
-    for key in ("level", "model", "engine", "opencode_model", "lane_model"):
+    for key in ("level", "model", "engine", "opencode_model", "lane_model", "cadence", "batch_post"):
         if key in review and not isinstance(review[key], str):
             raise WfError(f"{path}: [review].{key} must be a string")
     if "level" in review and review["level"] not in LEVELS:
@@ -191,6 +193,12 @@ def load(path=None):
         raise WfError(f"{path}: [review].skip_doc_only must be true or false")
     if review.get("engine", "claude") not in ENGINES:
         raise WfError(f"{path}: [review].engine must be claude or opencode")
+    if review.get("cadence", "pr") not in CADENCES:
+        raise WfError(f"{path}: [review].cadence must be pr or sprint")
+    if review.get("batch_post", "consolidated") not in BATCH_POSTS:
+        raise WfError(f"{path}: [review].batch_post must be consolidated or per-pr")
+    if "spec_shard_above" in review and not _number(review["spec_shard_above"], at_least=1, integer=True):
+        raise WfError(f"{path}: [review].spec_shard_above must be a positive integer")
     if "tier" in review:
         review["tier"] = _review_tier(review["tier"], path)
     if "lanes" in review or "tiers" in review:
@@ -237,8 +245,8 @@ def _opencode(raw, path):
 
 
 def _review_tier(raw, path):
-    """[review.tier] checked: maps tier name (light/standard/deep/fix) to per-tier review overrides."""
-    tier_names = ("light", "standard", "deep", "fix")
+    """[review.tier] checked: maps tier name (light/standard/deep/sprint/fix) to per-tier review overrides."""
+    tier_names = ("light", "standard", "deep", "sprint", "fix")
     if not isinstance(raw, dict):
         raise WfError(f"{path}: [review.tier] must be a table")
     out = {}
@@ -352,6 +360,9 @@ def _map(raw, path):
     if "languages" in raw and not (isinstance(raw["languages"], list)
                                    and all(isinstance(x, str) and x.strip() for x in raw["languages"])):
         raise WfError(f"{path}: [map].languages must be a list of non-empty strings")
+    if "shared" in raw and not (isinstance(raw["shared"], list)
+                                and all(isinstance(x, str) and x.strip() for x in raw["shared"])):
+        raise WfError(f"{path}: [map].shared must be a list of non-empty strings")
     if "index" in raw:
         out["index"] = [{"run": c["run"], "out": c.get("out")}
                         for c in _commands(raw["index"], "[map].index", ("run", "out"), path)]

@@ -19,8 +19,7 @@ record label (`[labels].record`, default `sprint-record`).
 from pathlib import Path
 
 from .. import ledger
-from . import WfError, usage
-from . import base_branch
+from . import UsageError, WfError, base_branch, usage
 
 
 def add_parser(sub, parents):
@@ -38,7 +37,8 @@ def run(args, cfg, board):
     label = record_label(cfg)
     base = base_branch(cfg, cfg.gate)
     common, _ = ledger.where()
-    sessions = ledger.latest(ledger.read(common, base), "session")
+    entries = ledger.read(common, base)
+    sessions = ledger.latest(entries, "session")
     paths = [p for p in dict.fromkeys(e.get("transcript") for e in sessions) if p and Path(p).is_file()]
     if not paths:
         raise WfError(f"no session on {base} in the ledger ({ledger.path(common, base)}) with a transcript here: "
@@ -56,9 +56,26 @@ def run(args, cfg, board):
         values["cache_ktokens"] = usage.kilo(t["cache_read"])
     if "turns" in cfg.fields:
         values["turns"] = t["turns"]
+    review_extra = ""
+    review_record = {}
+    if "review_ktokens" in cfg.fields:
+        matching = []
+        for e in ledger.of_kind(entries, "review"):
+            try:
+                ts = usage.when(e.get("at") or "")
+            except (UsageError, WfError):
+                continue
+            if ts >= since and (until is None or ts <= until):
+                matching.append(e)
+        if matching:
+            review_k = usage.kilo(sum(e.get("tokens", 0) for e in matching))
+            values["review_ktokens"] = review_k
+            review_extra = f", review {review_k}k ({len(matching)} run(s))"
+            review_record = {"review_ktokens": review_k}
     board.set_fields(item, values)
     window = f"{since:%Y-%m-%d %H:%M}–{f'{until:%Y-%m-%d %H:%M}' if until else 'now'} UTC"
-    yield (f"{shown}: orchestrator {usage.describe(t)}, {len(paths)} session(s) on {base}, {window}",
+    yield (f"{shown}: orchestrator {usage.describe(t)}{review_extra}, {len(paths)} session(s) on {base}, {window}",
            {"ref": shown, "branch": base, "sessions": len(paths), "since": since.isoformat(),
             "until": until.isoformat() if until else None, "ktokens": usage.kilo(t["tokens"]),
-            "cache_ktokens": usage.kilo(t["cache_read"]), **{k: v for k, v in t.items() if k != "read_paths"}})
+            "cache_ktokens": usage.kilo(t["cache_read"]), **review_record,
+            **{k: v for k, v in t.items() if k != "read_paths"}})

@@ -143,7 +143,7 @@ class ConfigTest(unittest.TestCase):
             lines = str(cm.exception).splitlines()
             self.assertEqual(lines, [
                 f"{p}: missing_brief: [review.lanes.security]: a lane that is not built in needs a brief",
-                f"{p}: bad_when: [review.lanes.security].when: must be always, issue_or_claude_md, history, not 'never'",
+                f"{p}: bad_when: [review.lanes.security].when: must be always, issue_or_claude_md, history, dupes, not 'never'",
                 f"{p}: empty_tier: [review.tiers].light: names no lanes",
                 f"{p}: unknown_lane: [review.tiers].deep: no lane named 'secrity'"])
             p.write_text(CONFIG.format(owner_type="user", deploy="", review=(
@@ -210,6 +210,45 @@ class ConfigTest(unittest.TestCase):
             for bad in ("steps = 0", 'steps = "250"', "steps = true"):
                 p.write_text(base + f"[opencode]\n{bad}\n")
                 with self.assertRaisesRegex(WfError, r"\[opencode\]\.steps must be a positive integer"):
+                    config.load(p)
+
+    def test_sprint_review_config_and_tier(self):
+        good = ('[review]\ncadence = "sprint"\nbatch_post = "per-pr"\nspec_shard_above = 5\n'
+                '[review.tier.sprint]\nmodel = "opus"\nlevel = "xhigh"\nbudget_usd = 15\n')
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.toml"
+            p.write_text(CONFIG.format(owner_type="user", deploy="", review=good))
+            cfg = config.load(p)
+            self.assertEqual(cfg.review["cadence"], "sprint")
+            self.assertEqual(cfg.review["batch_post"], "per-pr")
+            self.assertEqual(cfg.review["spec_shard_above"], 5)
+            self.assertEqual(cfg.review["tier"]["sprint"]["budget_usd"], 15)
+
+            bad = {
+                '[review]\ncadence = "weekly"\n': r"\[review\]\.cadence must be pr or sprint",
+                '[review]\ncadence = 1\n': r"\[review\]\.cadence must be a string",
+                '[review]\nbatch_post = "split"\n': r"\[review\]\.batch_post must be consolidated or per-pr",
+                '[review]\nbatch_post = false\n': r"\[review\]\.batch_post must be a string",
+                '[review]\nspec_shard_above = 0\n': r"\[review\]\.spec_shard_above must be a positive integer",
+                '[review]\nspec_shard_above = -1\n': r"\[review\]\.spec_shard_above must be a positive integer",
+                '[review]\nspec_shard_above = "3"\n': r"\[review\]\.spec_shard_above must be a positive integer",
+                '[review]\nspec_shard_above = true\n': r"\[review\]\.spec_shard_above must be a positive integer",
+                '[review.tier.sprint]\nfoo = 1\n': r"unknown \[review\.tier\.sprint\] keys: foo",
+            }
+            for rev, pattern in bad.items():
+                p.write_text(CONFIG.format(owner_type="user", deploy="", review=rev))
+                with self.assertRaisesRegex(WfError, pattern):
+                    config.load(p)
+
+    def test_map_shared_config(self):
+        base = CONFIG.format(owner_type="user", deploy="", review="")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.toml"
+            p.write_text(base + '[map]\nshared = ["src/utils.py", "src/gh.py"]\n')
+            self.assertEqual(config.load(p).map["shared"], ["src/utils.py", "src/gh.py"])
+            for bad in ('shared = "src/utils.py"', 'shared = [""]', "shared = [1]"):
+                p.write_text(base + f"[map]\n{bad}\n")
+                with self.assertRaisesRegex(WfError, r"\[map\]\.shared must be a list of non-empty strings"):
                     config.load(p)
 
 
